@@ -142,6 +142,62 @@ mod job_object {
     }
 }
 
+#[cfg(unix)]
+mod unix_pgroup {
+    const SIGKILL: i32 = 9;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// Ensures Chrome and all its renderer/GPU/crashpad children in the child process group
+    /// are terminated if the session is dropped or times out.
+    pub struct ProcessGroupGuard(i32);
+
+    impl ProcessGroupGuard {
+        pub fn new(pid: u32) -> Option<Self> {
+            i32::try_from(pid).ok().filter(|&p| p > 0).map(Self)
+        }
+
+        pub fn kill_group(&mut self) {
+            if self.0 > 0 {
+                unsafe {
+                    kill(-self.0, SIGKILL);
+                }
+                self.0 = 0;
+            }
+        }
+
+        pub fn disarm(&mut self) {
+            self.0 = 0;
+        }
+    }
+
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            self.kill_group();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_needs_no_sandbox() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if let Ok(val) = std::env::var("TIKTOK_STREAK_NO_SANDBOX") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => return false,
+            "1" | "true" | "yes" | "on" => return true,
+            _ => {}
+        }
+    }
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return true;
+    }
+    unsafe { geteuid() == 0 }
+}
+
 /// Low-level CDP WebSocket connection (decoupled from browser process for testability).
 pub struct CdpConn {
     ws: WsStream,
@@ -224,6 +280,8 @@ pub struct BrowserSession {
     conn: CdpConn,
     #[cfg(target_os = "windows")]
     _job: Option<job_object::JobGuard>,
+    #[cfg(unix)]
+    pgroup: Option<unix_pgroup::ProcessGroupGuard>,
     exited: bool,
 }
 
@@ -269,16 +327,30 @@ impl BrowserSession {
             cmd.arg("--headless=new").arg("--disable-gpu");
         }
 
+        #[cfg(target_os = "linux")]
+        if linux_needs_no_sandbox() {
+            cmd.arg("--no-sandbox").arg("--disable-dev-shm-usage");
+        }
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to launch browser at {}", browser.display()))?;
 
         #[cfg(target_os = "windows")]
         let job = child.id().and_then(job_object::JobGuard::attach);
+        #[cfg(unix)]
+        let mut pgroup = child.id().and_then(unix_pgroup::ProcessGroupGuard::new);
 
         let ws_url = match wait_for_page_ws_url(port, &mut child).await {
             Ok(url) => url,
             Err(err) => {
+                #[cfg(unix)]
+                if let Some(pg) = pgroup.as_mut() {
+                    pg.kill_group();
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(err);
@@ -288,6 +360,10 @@ impl BrowserSession {
         let conn = match CdpConn::connect(&ws_url).await {
             Ok(c) => c,
             Err(err) => {
+                #[cfg(unix)]
+                if let Some(pg) = pgroup.as_mut() {
+                    pg.kill_group();
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(err);
@@ -299,6 +375,8 @@ impl BrowserSession {
             conn,
             #[cfg(target_os = "windows")]
             _job: job,
+            #[cfg(unix)]
+            pgroup,
             exited: false,
         };
 
@@ -465,7 +543,16 @@ impl BrowserSession {
         .await;
         let _ = timeout(Duration::from_millis(80), self.conn.close()).await;
         let waited = timeout(Duration::from_millis(wait_ms), self.child.wait()).await;
-        if waited.is_err() {
+        if matches!(waited, Ok(Ok(_))) {
+            #[cfg(unix)]
+            if let Some(pg) = self.pgroup.as_mut() {
+                pg.disarm();
+            }
+        } else {
+            #[cfg(unix)]
+            if let Some(pg) = self.pgroup.as_mut() {
+                pg.kill_group();
+            }
             let _ = self.child.kill().await;
             let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
         }
@@ -476,10 +563,14 @@ impl BrowserSession {
 impl Drop for BrowserSession {
     fn drop(&mut self) {
         if !self.exited {
+            #[cfg(unix)]
+            if let Some(pg) = self.pgroup.as_mut() {
+                pg.kill_group();
+            }
             let _ = self.child.start_kill();
         }
-        // On Windows, dropping `_job` immediately closes the Job Object handle and terminates
-        // any lingering renderer/GPU/crashpad child processes.
+        // On Windows, dropping `_job` closes the Job Object handle and terminates lingering children;
+        // on Unix, dropping `pgroup` sends SIGKILL to the browser process group if not disarmed.
     }
 }
 
@@ -661,6 +752,18 @@ pub fn find_browser(override_path: Option<&str>) -> Result<PathBuf> {
         return Err(anyhow!("Configured browser_path is not a file: {p}"));
     }
 
+    for env_key in ["TIKTOK_STREAK_BROWSER", "CHROME_BIN", "CHROMIUM_BIN"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     let candidates: Vec<PathBuf> = {
         let mut list = Vec::new();
@@ -676,20 +779,55 @@ pub fn find_browser(override_path: Option<&str>) -> Result<PathBuf> {
     };
 
     #[cfg(target_os = "macos")]
-    let candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-    ];
+    let candidates: Vec<PathBuf> = {
+        let mut list = vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from(
+                "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            ),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home).join("Applications");
+            list.push(h.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            list.push(h.join("Chromium.app/Contents/MacOS/Chromium"));
+            list.push(h.join("Brave Browser.app/Contents/MacOS/Brave Browser"));
+            list.push(h.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+        }
+        list
+    };
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/bin/google-chrome"),
-        PathBuf::from("/usr/bin/google-chrome-stable"),
-        PathBuf::from("/usr/bin/chromium"),
-        PathBuf::from("/usr/bin/chromium-browser"),
-        PathBuf::from("/usr/bin/microsoft-edge"),
-    ];
+    let candidates: Vec<PathBuf> = {
+        let mut list = vec![
+            PathBuf::from("/usr/bin/google-chrome"),
+            PathBuf::from("/usr/bin/google-chrome-stable"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/usr/bin/chromium-browser"),
+            PathBuf::from("/usr/bin/brave-browser"),
+            PathBuf::from("/usr/bin/microsoft-edge"),
+            PathBuf::from("/usr/bin/microsoft-edge-stable"),
+            PathBuf::from("/snap/bin/chromium"),
+            PathBuf::from("/usr/local/bin/chromium"),
+        ];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for bin in [
+                    "google-chrome",
+                    "google-chrome-stable",
+                    "chromium",
+                    "chromium-browser",
+                    "brave-browser",
+                    "microsoft-edge",
+                ] {
+                    list.push(dir.join(bin));
+                }
+            }
+        }
+        list
+    };
 
     for c in candidates {
         if c.is_file() {
@@ -698,7 +836,7 @@ pub fn find_browser(override_path: Option<&str>) -> Result<PathBuf> {
     }
 
     Err(anyhow!(
-        "Could not find Chrome/Edge/Chromium automatically. Set `browser_path` in config.toml."
+        "Could not find Chrome/Edge/Chromium/Brave automatically. Set `behavior.browser_path` in config.toml or `CHROME_BIN`."
     ))
 }
 

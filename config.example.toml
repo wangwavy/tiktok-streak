@@ -6,15 +6,15 @@ randomize = false
 random_messages = ["🔥"]
 
 [schedule]
-# Auto-registers and updates the Windows Scheduled Task on login/run
+# Auto-registers and updates your OS scheduler (Windows Task Scheduler, macOS launchd, Linux systemd/cron)
 enabled = true
 # 24-hour local time (default "00:00" = 12:00 AM)
 time = "00:00"
 # Also run on first boot/logon if today's streaks were missed
 run_on_boot = true
-# Seconds to wait after logon so Wi-Fi/Ethernet comes up
+# Seconds to wait after boot/logon so Wi-Fi/Ethernet comes up
 boot_delay_secs = 45
-# Task Scheduler failure retries (e.g. slow network on wake)
+# Scheduler / daemon retries on failure (e.g. slow network on wake)
 retry_count = 3
 retry_interval_mins = 2
 wake_to_run = false
@@ -30,7 +30,7 @@ settle_ms = 1000
 pacing_ms = 0
 max_retries = 2
 run_timeout_secs = 180
-# Optional: override Chrome/Edge/Brave binary path
+# Optional: override Chrome/Edge/Chromium/Brave binary path (or set CHROME_BIN env var)
 # browser_path = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
 
 [notifications]

@@ -1,0 +1,15 @@
+services:
+  tiktok-streak:
+    build: .
+    container_name: tiktok-streak
+    restart: unless-stopped
+    init: true
+    shm_size: "512m"
+    # Match host UID/GID if ./data is owned by your user (or run `chown -R 10001:10001 ./data`)
+    user: "${UID:-10001}:${GID:-10001}"
+    environment:
+      # Set your local IANA timezone so schedule.time (default 00:00) matches your clock
+      TZ: "UTC"
+    volumes:
+      # Place your config.toml and logged-in .profile/ inside ./data
+      - ./data:/data

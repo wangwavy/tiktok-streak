@@ -1,0 +1,10 @@
+.git/
+target/
+.profile/
+config.toml
+state.json
+.run.lock
+*.log
+*.log.prev
+*.tmp*
+data/

@@ -116,10 +116,22 @@ enum Commands {
         /// TikTok handle (with or without @)
         handle: String,
     },
-    /// Manage the automatic Windows Scheduled Task (defaults to 00:00 + first-boot catch-up)
+    /// Manage the OS scheduled task (Windows Task Scheduler, macOS launchd, Linux systemd/cron)
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
+    },
+    /// Run a 24/7 built-in scheduler loop (ideal for Docker, VPS, or headless servers)
+    Daemon {
+        /// Skip the initial startup catch-up run (wait directly until next schedule.time)
+        #[arg(long)]
+        no_startup_run: bool,
+        /// Print detailed per-phase timing breakdown and chat logs
+        #[arg(short, long)]
+        verbose: bool,
+        /// Append run output into a log file (rotates automatically above 512 KiB)
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Send streak messages to all due targets (headless by default)
     Run {
@@ -167,37 +179,58 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum ScheduleAction {
-    /// Install or update the Windows Scheduled Task from config.toml [schedule]
+    /// Install or update the OS scheduled task from config.toml [schedule]
     Install,
-    /// Show current Windows Scheduled Task status
+    /// Show current OS scheduled task status
     Status,
-    /// Remove the Windows Scheduled Task
+    /// Remove the OS scheduled task
     Remove,
 }
 
 struct Logger {
+    path: Option<PathBuf>,
     file: Option<std::fs::File>,
 }
 
 impl Logger {
+    fn open_file(p: &Path) -> Option<std::fs::File> {
+        if let Ok(meta) = std::fs::metadata(p)
+            && meta.len() > MAX_LOG_BYTES
+        {
+            let backup = p.with_extension("log.prev");
+            let _ = std::fs::rename(p, backup);
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
+        let (date, time) = local_now_parts();
+        let _ = writeln!(f, "\n--- run {date} {time} ---");
+        Some(f)
+    }
+
     fn new(path: Option<&Path>) -> Self {
-        let file = path.and_then(|p| {
-            if let Ok(meta) = std::fs::metadata(p)
-                && meta.len() > MAX_LOG_BYTES
-            {
-                let backup = p.with_extension("log.prev");
-                let _ = std::fs::rename(p, backup);
-            }
-            let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
-            let (date, time) = local_now_parts();
-            let _ = writeln!(f, "\n--- run {date} {time} ---");
-            Some(f)
-        });
-        Self { file }
+        let owned = path.map(Path::to_path_buf);
+        let file = owned.as_deref().and_then(Self::open_file);
+        Self { path: owned, file }
+    }
+
+    fn rotate_if_needed(&mut self) {
+        let Some(ref p) = self.path else {
+            return;
+        };
+        let needs_rotate = self
+            .file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+        if needs_rotate {
+            self.file = None;
+            self.file = Self::open_file(p);
+        }
     }
 
     fn info(&mut self, msg: &str) {
         println!("{msg}");
+        self.rotate_if_needed();
         if let Some(f) = &mut self.file {
             let _ = writeln!(f, "[{}] {msg}", local_time_now());
         }
@@ -205,6 +238,7 @@ impl Logger {
 
     fn error(&mut self, msg: &str) {
         eprintln!("{msg}");
+        self.rotate_if_needed();
         if let Some(f) = &mut self.file {
             let _ = writeln!(f, "[{}] ERROR: {msg}", local_time_now());
         }
@@ -671,8 +705,9 @@ async fn real_main() -> Result<ExitCode> {
                     state.installed_task_name = Some(cfg.schedule.task_name.clone());
                     save_state(&state_path, &state)?;
                     println!(
-                        "Scheduled task '{}' installed (daily at {}, first-boot catch-up={} after {}s).",
+                        "Scheduled task '{}' installed on {} (daily at {}, first-boot catch-up={} after {}s).",
                         cfg.schedule.task_name,
+                        schedule::platform_scheduler_name(),
                         cfg.schedule.time,
                         cfg.schedule.run_on_boot,
                         cfg.schedule.boot_delay_secs
@@ -775,6 +810,7 @@ async fn real_main() -> Result<ExitCode> {
                 &mut log,
             );
 
+            let mut shutdown = ShutdownSignal::new();
             tokio::select! {
                 res = timeout(run_timeout, run_future) => {
                     match res {
@@ -793,11 +829,340 @@ async fn real_main() -> Result<ExitCode> {
                         }
                     }
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    log.error("Interrupted by Ctrl+C — shutting down cleanly.");
+                _ = shutdown.wait() => {
+                    log.error("Interrupted by shutdown signal — closing cleanly.");
                     Ok(ExitCode::FAILURE)
                 }
             }
+        }
+
+        Commands::Daemon {
+            no_startup_run,
+            verbose,
+            log_file,
+        } => {
+            cmd_daemon(
+                &base_dir,
+                &config_path,
+                &state_path,
+                &profile_dir,
+                no_startup_run,
+                verbose,
+                log_file.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+/// Persistent signal listener created once per command so SIGTERM is never lost between selects.
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CycleOutcome {
+    Completed,
+    Failed,
+    Shutdown,
+}
+
+/// Computes the wall-clock duration from `now` until the next local occurrence of `HH:MM:00`.
+fn duration_until_next_run(now: chrono::DateTime<chrono::Local>, hour: u8, minute: u8) -> Duration {
+    use chrono::{Duration as ChronoDuration, LocalResult, NaiveTime, TimeZone};
+    let target_time =
+        NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0).unwrap_or(NaiveTime::MIN);
+
+    let resolve_day = |date: chrono::NaiveDate| -> Option<chrono::DateTime<chrono::Local>> {
+        let naive = date.and_time(target_time);
+        match chrono::Local.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => Some(dt),
+            LocalResult::Ambiguous(a, _) => Some(a),
+            LocalResult::None => {
+                // DST spring-forward gap: advance 1 hour so the run still happens that day
+                match chrono::Local.from_local_datetime(&(naive + ChronoDuration::hours(1))) {
+                    LocalResult::Single(dt) => Some(dt),
+                    LocalResult::Ambiguous(a, _) => Some(a),
+                    LocalResult::None => None,
+                }
+            }
+        }
+    };
+
+    let today = now.date_naive();
+    let next = resolve_day(today)
+        .filter(|&dt| dt > now)
+        .or_else(|| resolve_day(today + ChronoDuration::days(1)))
+        .unwrap_or_else(|| now + ChronoDuration::hours(24));
+
+    let millis = (next - now).num_milliseconds().max(1000) as u64;
+    Duration::from_millis(millis)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_cycle(
+    base_dir: &Path,
+    config_path: &Path,
+    state_path: &Path,
+    profile_dir: &Path,
+    verbose: bool,
+    log: &mut Logger,
+    shutdown: &mut ShutdownSignal,
+) -> CycleOutcome {
+    log.rotate_if_needed();
+    let cfg = match load_config(config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            log.error(&format!("[DAEMON] Config error: {err:#}"));
+            return CycleOutcome::Failed;
+        }
+    };
+
+    let max_attempts = u32::from(cfg.schedule.retry_count) + 1;
+    let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+
+    for attempt in 1..=max_attempts {
+        let _lock = match RunLock::acquire(base_dir) {
+            Ok(l) => l,
+            Err(LockError::AlreadyHeld) => {
+                log.info("[DAEMON] Another tiktok-streak process is active; skipping cycle.");
+                return CycleOutcome::Completed;
+            }
+            Err(LockError::Io(err)) => {
+                log.error(&format!("[DAEMON] Lock error: {err:#}"));
+                return CycleOutcome::Failed;
+            }
+        };
+
+        let mut state = match load_state(state_path) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                log.error(&msg);
+                send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                return CycleOutcome::Failed;
+            }
+        };
+
+        let run_timeout = Duration::from_secs(cfg.behavior.run_timeout_secs);
+        let effective_headed = !cfg.behavior.headless;
+        let run_future = execute_run(
+            &cfg,
+            &mut state,
+            state_path,
+            profile_dir,
+            effective_headed,
+            false,
+            None,
+            None,
+            verbose,
+            log,
+        );
+
+        let outcome = tokio::select! {
+            res = timeout(run_timeout, run_future) => {
+                match res {
+                    Ok(Ok(code)) if code == ExitCode::SUCCESS => CycleOutcome::Completed,
+                    Ok(Ok(_)) => CycleOutcome::Failed,
+                    Ok(Err(err)) => {
+                        let msg = format!("Run failed: {err:#}");
+                        log.error(&msg);
+                        send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                        CycleOutcome::Failed
+                    }
+                    Err(_) => {
+                        let msg = format!("Run aborted after global timeout ({}s)", run_timeout.as_secs());
+                        log.error(&msg);
+                        send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                        CycleOutcome::Failed
+                    }
+                }
+            }
+            _ = shutdown.wait() => {
+                log.info("[DAEMON] Shutdown signal received during run.");
+                CycleOutcome::Shutdown
+            }
+        };
+
+        match outcome {
+            CycleOutcome::Completed | CycleOutcome::Shutdown => return outcome,
+            CycleOutcome::Failed => {}
+        }
+
+        if attempt < max_attempts {
+            log.info(&format!(
+                "[DAEMON] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
+                cfg.schedule.retry_interval_mins
+            ));
+            drop(_lock);
+            tokio::select! {
+                _ = sleep(retry_wait) => {}
+                _ = shutdown.wait() => {
+                    log.info("[DAEMON] Shutdown signal received during retry backoff.");
+                    return CycleOutcome::Shutdown;
+                }
+            }
+        }
+    }
+    CycleOutcome::Failed
+}
+
+async fn cmd_daemon(
+    base_dir: &Path,
+    config_path: &Path,
+    state_path: &Path,
+    profile_dir: &Path,
+    no_startup_run: bool,
+    verbose: bool,
+    log_file: Option<&Path>,
+) -> Result<ExitCode> {
+    let mut log = Logger::new(log_file);
+    let mut shutdown = ShutdownSignal::new();
+    let initial_cfg = load_config(config_path)?;
+    let mut last_valid_hhmm = initial_cfg.schedule.parse_hh_mm()?;
+
+    log.info(&format!(
+        "[DAEMON] Started (dir={}, schedule={}, run_on_boot={}).",
+        base_dir.display(),
+        initial_cfg.schedule.time,
+        initial_cfg.schedule.run_on_boot
+    ));
+
+    if !no_startup_run
+        && initial_cfg.schedule.run_on_boot
+        && run_daemon_cycle(
+            base_dir,
+            config_path,
+            state_path,
+            profile_dir,
+            verbose,
+            &mut log,
+            &mut shutdown,
+        )
+        .await
+            == CycleOutcome::Shutdown
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut warned_bad_cfg = false;
+    loop {
+        match load_config(config_path).and_then(|c| c.schedule.parse_hh_mm()) {
+            Ok(hhmm) => {
+                if hhmm != last_valid_hhmm {
+                    log.info(&format!(
+                        "[DAEMON] Picked up updated schedule time {:02}:{:02}.",
+                        hhmm.0, hhmm.1
+                    ));
+                    last_valid_hhmm = hhmm;
+                }
+                warned_bad_cfg = false;
+            }
+            Err(err) => {
+                if !warned_bad_cfg {
+                    log.error(&format!(
+                        "[DAEMON] Config reload error ({err:#}); keeping {:02}:{:02}.",
+                        last_valid_hhmm.0, last_valid_hhmm.1
+                    ));
+                    warned_bad_cfg = true;
+                }
+            }
+        }
+
+        let (hour, minute) = last_valid_hhmm;
+        let total_wait = duration_until_next_run(chrono::Local::now(), hour, minute);
+        log.info(&format!(
+            "[DAEMON] Next run scheduled for {:02}:{:02} local time (sleeping {}m {}s).",
+            hour,
+            minute,
+            total_wait.as_secs() / 60,
+            total_wait.as_secs() % 60
+        ));
+
+        // Sleep in bounded 60s chunks so host suspend/NTP jumps and schedule.time edits take effect promptly.
+        let mut target_changed = false;
+        loop {
+            let now = chrono::Local::now();
+            let remaining = duration_until_next_run(now, hour, minute);
+            if remaining <= Duration::from_secs(60) {
+                tokio::select! {
+                    _ = sleep(remaining + Duration::from_secs(1)) => {}
+                    _ = shutdown.wait() => {
+                        log.info("[DAEMON] Shutting down cleanly.");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
+                break;
+            }
+            tokio::select! {
+                _ = sleep(Duration::from_secs(60)) => {}
+                _ = shutdown.wait() => {
+                    log.info("[DAEMON] Shutting down cleanly.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            if let Ok(hhmm) = load_config(config_path).and_then(|c| c.schedule.parse_hh_mm())
+                && hhmm != last_valid_hhmm
+            {
+                target_changed = true;
+                break;
+            }
+        }
+
+        if target_changed {
+            continue;
+        }
+
+        if run_daemon_cycle(
+            base_dir,
+            config_path,
+            state_path,
+            profile_dir,
+            verbose,
+            &mut log,
+            &mut shutdown,
+        )
+        .await
+            == CycleOutcome::Shutdown
+        {
+            return Ok(ExitCode::SUCCESS);
         }
     }
 }
@@ -852,6 +1217,14 @@ fn resolve_editor_command() -> Result<(String, Vec<String>)> {
     }
     if cfg!(target_os = "windows") {
         Ok(("notepad.exe".to_string(), Vec::new()))
+    } else if cfg!(target_os = "macos")
+        && std::env::var_os("SSH_CONNECTION").is_none()
+        && std::env::var_os("SSH_TTY").is_none()
+    {
+        Ok((
+            "open".to_string(),
+            vec!["-W".to_string(), "-n".to_string(), "-t".to_string()],
+        ))
     } else {
         Ok(("vi".to_string(), Vec::new()))
     }
@@ -984,8 +1357,9 @@ fn cmd_config(
                 }
             }
 
-            // Edit a temporary copy so invalid syntax never leaves a broken config.toml on disk.
-            let tmp_edit = base_dir.join(format!("config.tmp.edit.{}", std::process::id()));
+            // Edit a temporary copy (with .toml extension for syntax highlighting) so invalid syntax
+            // never leaves a broken config.toml on disk.
+            let tmp_edit = base_dir.join(format!("config.tmp.{}.toml", std::process::id()));
             if config_path.exists() {
                 std::fs::copy(config_path, &tmp_edit).with_context(|| {
                     format!("Failed copying {} for editing", config_path.display())
@@ -1208,7 +1582,8 @@ fn sync_schedule_if_needed(
                 Ok(removed) => {
                     if removed {
                         log.info(&format!(
-                            "[SCHEDULE] Removed disabled Windows task '{prev_name}'."
+                            "[SCHEDULE] Removed disabled {} task '{prev_name}'.",
+                            schedule::platform_scheduler_name()
                         ));
                     }
                     state.schedule_signature = None;
@@ -1249,7 +1624,8 @@ fn sync_schedule_if_needed(
             state.installed_task_name = Some(cfg.schedule.task_name.clone());
             let _ = save_state(state_path, state);
             log.info(&format!(
-                "[SCHEDULE] Auto-configured Windows task '{}' (daily {}, boot_catchup={} [{}s]).",
+                "[SCHEDULE] Auto-configured {} task '{}' (daily {}, boot_catchup={} [{}s]).",
+                schedule::platform_scheduler_name(),
                 cfg.schedule.task_name,
                 cfg.schedule.time,
                 cfg.schedule.run_on_boot,
@@ -1828,5 +2204,24 @@ mod tests {
         assert_eq!(pick_message(&cfg, &targets[1], None, 0, 0), "a");
         assert_eq!(pick_message(&cfg, &targets[1], None, 0, 1), "b");
         assert_eq!(pick_message(&cfg, &targets[1], None, 1, 1), "c");
+    }
+
+    #[test]
+    fn computes_duration_until_next_local_schedule_time() {
+        use chrono::{NaiveDate, TimeZone};
+        let base_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let morning = chrono::Local
+            .from_local_datetime(&base_date.and_hms_opt(8, 0, 0).unwrap())
+            .single()
+            .unwrap();
+        let d_same_day = duration_until_next_run(morning, 9, 30);
+        assert_eq!(d_same_day.as_secs(), 90 * 60);
+
+        let d_next_day = duration_until_next_run(morning, 0, 0);
+        assert_eq!(d_next_day.as_secs(), 16 * 3600);
+
+        // Exact boundary schedules for tomorrow (never 0s spin)
+        let d_exact = duration_until_next_run(morning, 8, 0);
+        assert_eq!(d_exact.as_secs(), 24 * 3600);
     }
 }
