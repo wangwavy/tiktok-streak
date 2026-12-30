@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Fake TikTok inbox for the send tests. Same data-e2e hooks as the real page, no network. -->
+<style>
+  #side { position: absolute; left: 0; width: 300px; height: 800px; overflow-y: auto; }
+  #pane { position: absolute; left: 320px; width: 900px; height: 800px; }
+  [data-e2e="dm-new-chat-item"] { display: flex; }
+  [data-e2e="dm-new-chat-item"].mine { justify-content: flex-end; }
+</style>
+<div id="side" data-e2e="dm-new-conversation-list"></div>
+<div id="pane"></div>
+<script>
+  let nextId = 7000000000000000100n;
+  const newId = () => String(nextId++);
+  const chats = {};
+  let open = null;
+
+  const addMessage = (cid, text, mine = true, extra = {}) =>
+    chats[cid].messages.push({ id: newId(), text, mine, ...extra });
+
+  // behaviour: what pressing send does in this chat (see `send` below)
+  const addChat = (cid, nick, opts = {}) => {
+    chats[cid] = { nick, uid: cid.split(':').pop(), messages: [], behaviour: 'ok', sends: 0, ...opts };
+    if (!opts.empty) { addMessage(cid, '🔥'); addMessage(cid, 'hey', false); addMessage(cid, '🔥'); }
+    const row = document.createElement('div');
+    row.dataset.conversationId = cid;
+    row.innerHTML = '<div data-e2e="dm-new-conversation-item"><span data-e2e="dm-new-conversation-nickname"></span></div>';
+    row.querySelector('span').textContent = nick;
+    row.onclick = () => { if (open !== cid) setTimeout(() => show(cid), chats[cid].openDelay || 20); };
+    document.getElementById('side').append(row);
+  };
+
+  const renderList = () => {
+    const list = document.querySelector('[data-e2e="dm-new-message-list"]');
+    const have = new Set([...list.children].map((el) => el.dataset.messageId));
+    for (const m of chats[open].messages) {
+      if (have.has(m.id)) continue;
+      const el = document.createElement('div');
+      el.dataset.e2e = 'dm-new-chat-item';
+      el.dataset.messageId = m.id;
+      if (m.mine) el.className = 'mine';
+      const bubble = document.createElement('span');
+      bubble.innerText = m.text;
+      el.append(bubble);
+      if (m.failed) el.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
+      list.append(el);
+    }
+  };
+
+  const show = (cid) => {
+    open = cid;
+    const chat = chats[cid];
+    document.getElementById('pane').innerHTML =
+      '<b data-e2e="dm-new-chat-nickname"></b><i data-e2e="chat-uniqueid"></i>' +
+      '<div data-e2e="dm-new-message-list"></div>' +
+      '<div data-e2e="dm-new-chat-bottom"><div data-e2e="message-input-area">' +
+      '<div contenteditable="true" role="textbox" style="min-height:20px"></div></div>' +
+      '<button data-e2e="dm-new-send-btn">Send</button></div>';
+    document.querySelector('[data-e2e="dm-new-chat-nickname"]').textContent = chat.nick;
+    document.querySelector('[data-e2e="chat-uniqueid"]').textContent = '@' + chat.uid;
+    document.querySelector('[data-e2e="dm-new-send-btn"]').onclick = () => send(cid);
+    setTimeout(() => open === cid && renderList(), chat.historyDelay || 0);
+  };
+
+  const send = (cid) => {
+    const chat = chats[cid];
+    const box = document.querySelector('[contenteditable]');
+    const text = box.innerText;
+    chat.sends++;
+    if (chat.behaviour === 'stuck') return;             // click does nothing, text stays in the box
+    box.textContent = '';
+    if (chat.behaviour === 'vanish') return;            // box clears but no bubble ever shows up
+    addMessage(cid, text, true, { failed: chat.behaviour === 'rejected' });
+    renderList();
+    if (chat.behaviour === 'captcha')
+      document.body.insertAdjacentHTML('beforeend', '<div id="captcha_container">Verify to continue</div>');
+    if (chat.behaviour === 'reload') setTimeout(() => location.reload(), 50);
+    if (chat.behaviour === 'hang') setTimeout(() => { for (;;); }, 50);
+  };
+</script>

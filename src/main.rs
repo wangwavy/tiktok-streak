@@ -15,6 +15,7 @@ use config::{
 };
 use lock::{LockError, RunLock};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -340,10 +341,12 @@ async fn real_main() -> Result<ExitCode> {
                     "disabled"
                 } else if !t.is_scheduled_for_weekday(snap.weekday) {
                     "off-day"
-                } else if last.map(|r| r.date.as_str()) == Some(snap.date.as_str()) {
-                    "sent today"
                 } else {
-                    "due"
+                    match last.filter(|r| r.date == snap.date) {
+                        Some(r) if r.confirmed => "sent today",
+                        Some(_) => "sent today, not confirmed",
+                        None => "due",
+                    }
                 };
                 let kind = if t.is_group { "group" } else { "dm" };
                 let last_str = last
@@ -1703,6 +1706,101 @@ fn sync_schedule_if_needed(
     }
 }
 
+/// Keeps `state.json` truthful about sends while a run is going on. A send goes on record as
+/// unconfirmed before it is clicked, so a crash, timeout or failed check can't lead to a duplicate.
+struct SendLedger<'a> {
+    state: &'a mut State,
+    path: &'a Path,
+    /// Records as they were before this run, put back when TikTok says a message was not sent.
+    before: BTreeMap<String, Option<SentRecord>>,
+}
+
+impl<'a> SendLedger<'a> {
+    fn new(state: &'a mut State, path: &'a Path) -> Self {
+        Self {
+            state,
+            path,
+            before: BTreeMap::new(),
+        }
+    }
+
+    /// The send button is about to be clicked. On an error it must not be.
+    fn sending(&mut self, target: &Target, message: &str, anchors: Vec<String>) -> Result<()> {
+        let key = target.state_key();
+        let (date, time) = local_now_parts();
+        // A `--force` resend must not make a target due again that already got today's message
+        if let Some(rec) = self.state.sent.get(&key)
+            && rec.confirmed
+            && rec.date == date
+        {
+            return Ok(());
+        }
+        let prev = self.state.sent.insert(
+            key.clone(),
+            SentRecord {
+                label: target.label.clone(),
+                date,
+                time,
+                message: message.to_string(),
+                confirmed: false,
+                anchors,
+            },
+        );
+        self.before.entry(key).or_insert(prev);
+        save_state(self.path, self.state).context("Stopped before sending")
+    }
+
+    /// The message was seen in the chat.
+    fn confirmed(&mut self, target: &Target) -> Result<()> {
+        if let Some(rec) = self.state.sent.get_mut(&target.state_key()) {
+            rec.confirmed = true;
+            rec.anchors.clear();
+        }
+        save_state(self.path, self.state)
+    }
+
+    /// Sends of this run that are still not confirmed.
+    fn unconfirmed(&self) -> Vec<&str> {
+        self.before
+            .keys()
+            .filter_map(|key| self.state.sent.get(key))
+            .filter(|rec| !rec.confirmed)
+            .map(|rec| rec.label.as_str())
+            .collect()
+    }
+
+    /// The message certainly did not go out, so the target is due again.
+    fn not_sent(&mut self, target: &Target) -> Result<()> {
+        let key = target.state_key();
+        match self.before.remove(&key) {
+            Some(Some(prev)) => {
+                self.state.sent.insert(key, prev);
+            }
+            Some(None) => {
+                self.state.sent.remove(&key);
+            }
+            None => return Ok(()),
+        }
+        save_state(self.path, self.state)
+    }
+}
+
+/// What to look for in the chat before sending, when an earlier run today sent without confirmation.
+fn recheck_for(state: &State, target: &Target, today: &str) -> Option<tiktok::Recheck> {
+    state
+        .sent
+        .get(&target.state_key())
+        .filter(|r| r.date == today && !r.confirmed)
+        .map(|r| tiktok::Recheck {
+            message: r.message.clone(),
+            anchors: r.anchors.clone(),
+        })
+}
+
+fn unconfirmed_note(reason: &str) -> String {
+    format!("may have been sent, not confirmed: {reason}")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_run(
     cfg: &Config,
@@ -1744,14 +1842,15 @@ async fn execute_run(
             continue;
         }
         let key = t.state_key();
-        if !force && state.sent.get(&key).map(|r| r.date.as_str()) == Some(run_date.as_str()) {
-            skipped_sent += 1;
-            log.info(&format!(
-                "[SKIP] {} (already sent today at {})",
-                t.label, state.sent[&key].time
-            ));
-        } else {
-            due.push(t.clone());
+        match state.sent.get(&key) {
+            Some(r) if !force && r.confirmed && r.date == run_date => {
+                skipped_sent += 1;
+                log.info(&format!(
+                    "[SKIP] {} (already sent today at {})",
+                    t.label, r.time
+                ));
+            }
+            _ => due.push(t.clone()),
         }
     }
 
@@ -1768,6 +1867,9 @@ async fn execute_run(
         log.error("No matching enabled targets in config.toml");
         return Ok(ExitCode::FAILURE);
     }
+
+    // Without a writable state.json a retry would send everything again, so find out before sending
+    save_state(state_path, state)?;
 
     let t_chrome = Instant::now();
     let mut browser = BrowserSession::launch(
@@ -1803,6 +1905,17 @@ async fn execute_run(
         let mut failures: Vec<(String, String)> = Vec::new();
         let mut fallback_indices: Vec<(usize, String)> = Vec::new();
 
+        let rechecks: Vec<Option<tiktok::Recheck>> = due
+            .iter()
+            .map(|t| {
+                if force {
+                    None
+                } else {
+                    recheck_for(state, t, &run_date)
+                }
+            })
+            .collect();
+        let mut ledger = SendLedger::new(state, state_path);
         let mut specs: Vec<tiktok::BatchTargetSpec> = Vec::with_capacity(due.len());
         let mut messages: Vec<String> = Vec::with_capacity(due.len());
         for (idx, t) in due.iter().enumerate() {
@@ -1812,6 +1925,7 @@ async fn execute_run(
                     idx,
                     cid: cid.to_string(),
                     message: msg.clone(),
+                    recheck: rechecks[idx].clone(),
                 });
             } else {
                 fallback_indices.push((idx, msg.clone()));
@@ -1862,9 +1976,30 @@ async fn execute_run(
                 cfg.behavior.settle_ms,
                 cfg.behavior.verify_delivery,
                 cfg.behavior.max_retries,
-                cfg.behavior.run_timeout_secs,
+                Duration::from_secs(cfg.behavior.run_timeout_secs)
+                    .saturating_sub(t_total.elapsed()),
+                &mut |idx, anchors| {
+                    if let (Some(target), Some(msg)) = (due.get(idx), messages.get(idx)) {
+                        ledger.sending(target, msg, anchors)?;
+                    }
+                    Ok(())
+                },
             )
-            .await?;
+            .await;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let pending = ledger.unconfirmed();
+                    if pending.is_empty() {
+                        return Err(err);
+                    }
+                    let list = pending.join(", ");
+                    return Err(err.context(format!(
+                        "Stopped half way. These may have been sent and get checked before the next send: {list}"
+                    )));
+                }
+            };
+            auth_aborted = batch.auth_blocked;
 
             dispatch_total_ms = batch.dispatch_total_ms;
             settle_total_ms = batch.settle_ms;
@@ -1896,16 +2031,12 @@ async fn execute_run(
                         } else {
                             log.info(&format!("  [OK] Sent \"{msg}\" -> {}", target.label));
                         }
-                        let (d, tm) = local_now_parts();
-                        state.sent.insert(
-                            target.state_key(),
-                            SentRecord {
-                                label: target.label.clone(),
-                                date: d,
-                                time: tm,
-                                message: msg.clone(),
-                            },
-                        );
+                        ledger.confirmed(target)?;
+                    }
+                    "unconfirmed" => {
+                        let err = unconfirmed_note(&item.error);
+                        log.error(&format!("  [CHECK] {}: {err}", target.label));
+                        failures.push((target.label.clone(), err));
                     }
                     "not_in_sidebar" => {
                         if target.user_id.is_some() {
@@ -1922,6 +2053,7 @@ async fn execute_run(
                         failures.push((target.label.clone(), item.error));
                     }
                     _ => {
+                        ledger.not_sent(target)?;
                         let err = if item.error.is_empty() {
                             "Send failed".to_string()
                         } else {
@@ -1941,10 +2073,6 @@ async fn execute_run(
                     failures.push((target.label.clone(), err));
                 }
             }
-
-            if sent_ok > 0 {
-                save_state(state_path, state)?;
-            }
         }
 
         // Account for any queued fallback targets if sidebar batch aborted on auth/CAPTCHA
@@ -1962,10 +2090,12 @@ async fn execute_run(
                     &mut browser,
                     target,
                     msg,
+                    rechecks[*idx].as_ref(),
                     cfg.behavior.settle_ms,
                     cfg.behavior.verify_delivery,
                     cfg.behavior.max_retries,
                     verbose,
+                    &mut |anchors| ledger.sending(target, msg, anchors),
                 )
                 .await
                 {
@@ -1975,24 +2105,22 @@ async fn execute_run(
                             "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
                             target.label
                         ));
-                        let (d, tm) = local_now_parts();
-                        state.sent.insert(
-                            target.state_key(),
-                            SentRecord {
-                                label: target.label.clone(),
-                                date: d,
-                                time: tm,
-                                message: msg.clone(),
-                            },
-                        );
-                        save_state(state_path, state)?;
+                        ledger.confirmed(target)?;
                     }
                     Ok((d_out, v_opt)) => {
-                        let err = v_opt
+                        let unconfirmed =
+                            d_out.submitted && v_opt.as_ref().is_some_and(|v| !v.rejected);
+                        let mut err = v_opt
                             .and_then(|v| v.error)
                             .or(d_out.error)
                             .unwrap_or_else(|| "Fallback send failed".into());
-                        log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        if unconfirmed {
+                            err = unconfirmed_note(&err);
+                            log.error(&format!("  [CHECK] {}: {err}", target.label));
+                        } else {
+                            ledger.not_sent(target)?;
+                            log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        }
                         failures.push((target.label.clone(), err));
                         if d_out.auth_required {
                             for (rem_idx, _) in &fallback_indices[pos + 1..] {
@@ -2005,7 +2133,10 @@ async fn execute_run(
                         }
                     }
                     Err(err) => {
-                        let msg_err = format!("{err:#}");
+                        let mut msg_err = format!("{err:#}");
+                        if ledger.unconfirmed().contains(&target.label.as_str()) {
+                            msg_err = unconfirmed_note(&msg_err);
+                        }
                         log.error(&format!("  [FAIL] {}: {msg_err}", target.label));
                         failures.push((target.label.clone(), msg_err));
                     }
@@ -2350,5 +2481,97 @@ mod tests {
         assert!(new_contents.contains("after rotation"));
         drop(logger);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_records_sends_before_they_are_confirmed_and_forgets_failed_ones() {
+        let dir = std::env::temp_dir().join(format!("ts_ledger_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let targets = sample_targets();
+        let (sent, rejected, pending) = (&targets[0], &targets[1], &targets[3]);
+        let today = local_snapshot().date;
+
+        let mut state = State::default();
+        let mut ledger = SendLedger::new(&mut state, &path);
+        for t in [sent, rejected, pending] {
+            ledger
+                .sending(t, "🔥", vec!["dom:7000000000000000001".into()])
+                .unwrap();
+        }
+        // On disk before any result is known, so a crash right here can't cause a second message
+        let on_disk = load_state(&path).unwrap();
+        assert_eq!(on_disk.sent.len(), 3);
+        assert!(on_disk.sent.values().all(|r| !r.confirmed));
+
+        ledger.confirmed(sent).unwrap();
+        ledger.not_sent(rejected).unwrap();
+        assert_eq!(ledger.unconfirmed(), ["Duplicate"]);
+
+        let state = load_state(&path).unwrap();
+        assert!(state.sent[&sent.state_key()].confirmed);
+        assert!(!state.sent.contains_key(&rejected.state_key()));
+        assert!(recheck_for(&state, sent, &today).is_none());
+        let recheck = recheck_for(&state, pending, &today).unwrap();
+        assert_eq!(recheck.anchors, ["dom:7000000000000000001"]);
+        // Yesterday's leftovers don't matter any more
+        assert!(recheck_for(&state, pending, "2000-01-01").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_resend_brings_back_the_earlier_record() {
+        let dir = std::env::temp_dir().join(format!("ts_ledger_prev_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let target = &sample_targets()[0];
+        // A state.json written by an older version has no `confirmed` field and counts as confirmed
+        let old = r#"{"sent":{"cid:0:1:1:111":{"label":"Sunny","date":"2026-01-01","time":"00:00:01","message":"hi"}}}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut state = load_state(&path).unwrap();
+        assert!(state.sent["cid:0:1:1:111"].confirmed);
+
+        let mut ledger = SendLedger::new(&mut state, &path);
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.not_sent(target).unwrap();
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].date, "2026-01-01");
+
+        // An unconfirmed `--force` resend leaves today's confirmed record alone
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.confirmed(target).unwrap();
+        ledger.sending(target, "again", vec![]).unwrap();
+        assert!(ledger.unconfirmed().is_empty());
+        assert!(ledger.state.sent["cid:0:1:1:111"].confirmed);
+
+        // No click without a record on disk
+        let mut ledger = SendLedger::new(&mut state, Path::new("/no/such/dir/state.json"));
+        assert!(ledger.sending(&sample_targets()[1], "🔥", vec![]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_negative_priority_and_scheduled_runs() {
+        let add = Cli::try_parse_from(["tiktok-streak", "add", "@friend", "--priority", "-1"]);
+        assert!(matches!(
+            add.unwrap().command,
+            Commands::Add {
+                priority: Some(-1),
+                ..
+            }
+        ));
+        let run = Cli::try_parse_from([
+            "tiktok-streak",
+            "--dir",
+            "x",
+            "run",
+            "--retry",
+            "--log-file",
+            "l",
+        ]);
+        assert!(matches!(
+            run.unwrap().command,
+            Commands::Run { retry: true, .. }
+        ));
     }
 }

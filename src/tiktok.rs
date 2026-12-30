@@ -19,17 +19,30 @@ pub struct ResolvedUser {
     pub nickname: Option<String>,
 }
 
+/// A message sent earlier today that never got confirmed. The next run looks for it in the chat
+/// before it sends anything, so an unconfirmed send is never repeated blindly.
+#[derive(Debug, Clone, Serialize)]
+pub struct Recheck {
+    pub message: String,
+    /// IDs of the last messages that were in the chat right before that send.
+    pub anchors: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct BatchTargetSpec {
     pub idx: usize,
     pub cid: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<Recheck>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BatchItemResult {
     pub idx: usize,
-    pub status: String, // "ok" | "not_in_sidebar" | "auth_required" | "failed"
+    /// "ok" | "not_in_sidebar" | "auth_required" | "failed" (not sent, safe to retry)
+    /// | "unconfirmed" (send was clicked but never confirmed, must not be resent blindly)
+    pub status: String,
     pub header: String,
     pub error: String,
     pub dispatch_ms: u64,
@@ -42,6 +55,25 @@ pub struct BatchRunResponse {
     pub dispatch_total_ms: u64,
     pub settle_ms: u64,
     pub verify_total_ms: u64,
+    /// Login or CAPTCHA page showed up, so nothing else can be sent in this run.
+    #[serde(default)]
+    pub auth_blocked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendingEvent {
+    idx: usize,
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchProgress {
+    #[serde(default)]
+    lost: bool,
+    #[serde(default)]
+    sending: Vec<SendingEvent>,
+    done: Option<BatchRunResponse>,
+    error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -54,6 +86,8 @@ pub struct DispatchOutcome {
 #[derive(Debug)]
 pub struct VerifyOutcome {
     pub verified: bool,
+    /// TikTok itself showed the message as failed, so it never reached the friend.
+    pub rejected: bool,
     pub error: Option<String>,
 }
 
@@ -86,6 +120,8 @@ fn is_transient_nav_error(err: &anyhow::Error) -> bool {
         || msg.contains("cannot find context")
         || msg.contains("inspected target navigated")
 }
+
+const EARLIER_SEND_UNKNOWN: &str = "could not tell from the chat, so it was not sent again. Look yourself and use `run --force --only <name>` if it is missing";
 
 /// Event-driven inbox readiness waiter using a single CDP evaluation + MutationObserver
 /// (eliminates dozens of sequential 35ms polling RTTs while waking on the exact hydration tick).
@@ -330,6 +366,9 @@ const readBaseline = () => {
 const getNewItemsSince = (list, baseline) => {
     const items = [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')];
     if (items.length === 0) return [];
+    // Nothing was loaded when the baseline was read, so with several messages here now there is no
+    // telling the new one from old history (yesterday's identical emoji would match).
+    if (baseline.count === 0) return items.length === 1 ? items : [];
     const anchorKeys = baseline.lastKeys && baseline.lastKeys.length > 0
         ? baseline.lastKeys
         : (baseline.lastKey ? [baseline.lastKey] : []);
@@ -346,9 +385,51 @@ const getNewItemsSince = (list, baseline) => {
     }
     const lastSig = norm(items[items.length - 1].textContent).slice(0, 80);
     if (baseline.sig && lastSig !== baseline.sig) {
-        return items.slice(-3);
+        // Only the very last message is known to be new
+        return items.slice(-1);
     }
     return [];
+};
+
+// Only keys that hold a long server-side message ID still mean the same message after a page reload
+const stableAnchors = (baseline) => (baseline.lastKeys || []).filter(k => /\d{15,}/.test(k));
+
+// Our own messages sit on the right half of the chat
+const isOwnMessage = (item, list, snippet, multiline) => {
+    let el = item;
+    for (;;) {
+        const child = [...el.children].find(c => readItemText(c, multiline).includes(snippet));
+        if (!child) break;
+        el = child;
+    }
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const r = range.getBoundingClientRect();
+    const l = list.getBoundingClientRect();
+    return r.width > 0 && r.left + r.width / 2 > l.left + l.width / 2;
+};
+
+// Looks for a message from an earlier run in the open chat:
+// 'sent' = it is there, 'absent' = it provably is not (safe to resend), 'unknown' = can't tell
+const recheckSent = async (recheck) => {
+    const snippet = Array.from(norm(recheck.message)).slice(0, 12).join('');
+    if (!snippet || recheck.anchors.length === 0) return 'unknown';
+    const multiline = norm(recheck.message).includes('\n');
+    const itemsAfterAnchor = () => {
+        const list = findMsgList();
+        const items = list ? [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')] : [];
+        for (let k = recheck.anchors.length - 1; k >= 0; k--) {
+            const at = items.findIndex(el => getItemKey(el) === recheck.anchors[k]);
+            if (at >= 0) return items.slice(at + 1);
+        }
+        return null;
+    };
+    const matches = () => (itemsAfterAnchor() || []).filter(el => readItemText(el, multiline).includes(snippet));
+    await waitUntil(document.body, () => matches().length > 0, 3000);
+    if (!itemsAfterAnchor()) return 'unknown';
+    const found = matches().filter(el => !hasFailIcon(el));
+    if (found.length === 0) return 'absent';
+    return found.some(el => isOwnMessage(el, findMsgList(), snippet, multiline)) ? 'sent' : 'unknown';
 };
 
 const isRedCssColor = (val) => {
@@ -445,7 +526,8 @@ const waitAndVerifyCurrentChat = async (message, baseline, sentKey, timeoutMs) =
     return res || last;
 };
 
-const pasteAndSubmit = async (message) => {
+// `onSending` gets the baseline and has to finish before send is clicked
+const pasteAndSubmit = async (message, onSending) => {
     if (checkPrivacyBlock()) {
         return { ok: false, terminal: true, error: 'Message blocked by TikTok privacy settings' };
     }
@@ -453,6 +535,8 @@ const pasteAndSubmit = async (message) => {
     if (!input) {
         return { ok: false, terminal: false, error: 'Message input not found' };
     }
+    // An empty list is usually history that is still loading, and a baseline needs that history
+    await waitUntil(document.body, () => readBaseline().count > 0, 3000);
     const baseline = readBaseline();
     const expectedNorm = norm(message);
 
@@ -525,6 +609,7 @@ const pasteAndSubmit = async (message) => {
         return null;
     }, 1500);
 
+    if (onSending) await onSending(baseline);
     if (sendBtn) {
         if (typeof sendBtn.click === 'function') {
             sendBtn.click();
@@ -671,6 +756,7 @@ pub async fn inbox_is_open(browser: &mut BrowserSession) -> Result<bool> {
 /// 1. Pass 1: clicks each target by immutable `data-conversation-id`, waits via `MutationObserver`
 ///    on `document.body` for header + message-list transition, pastes via Draft.js, clicks send,
 ///    records `dispatchedAt` and unique optimistic React fiber key.
+///    Right before each send click it reports the target, and `on_sending` gets that report.
 /// 2. Pass 2 (overlapped settle!): sweeps dispatched targets in chronological order `0..N-1`,
 ///    sleeping only `max(0, settle_ms - elapsed_since_dispatch)` per target — overlapping earlier
 ///    switches with later targets' server settle windows while guaranteeing every target gets >= `settle_ms`!
@@ -684,18 +770,21 @@ pub async fn run_sidebar_batch(
     settle_ms: u64,
     verify_delivery: bool,
     max_retries: u8,
-    run_timeout_secs: u64,
+    time_left: Duration,
+    on_sending: &mut dyn FnMut(usize, Vec<String>) -> Result<()>,
 ) -> Result<BatchRunResponse> {
     let specs_json = serde_json::to_string(specs)?;
     let preload_cid_json = serde_json::to_string(&preload_cid.unwrap_or(""))?;
     let preload_uid_json = serde_json::to_string(&preload_uid.unwrap_or(""))?;
     let verify_flag = if verify_delivery { "true" } else { "false" };
+    let unknown_json = serde_json::to_string(EARLIER_SEND_UNKNOWN)?;
 
-    // Size CDP timeout dynamically from config bounds and keep a 10s safety margin below run_timeout_secs.
+    // Size the batch timeout from config bounds and keep a 10s safety margin below what is left of
+    // run_timeout_secs after browser launch and inbox load.
     let estimated_secs = 25
         + (settle_ms / 1000)
         + (specs.len() as u64) * (4 + (pacing_ms / 1000) + (max_retries as u64) * 3);
-    let max_allowed = run_timeout_secs.saturating_sub(10).max(20);
+    let max_allowed = time_left.as_secs().saturating_sub(10).max(20);
     let cdp_timeout_secs = estimated_secs.min(max_allowed);
     let verify_reserve_secs = if verify_delivery {
         ((specs.len() as u64) * 2 + (settle_ms / 1000) + 4).clamp(12, 25)
@@ -706,7 +795,16 @@ pub async fn run_sidebar_batch(
     let dispatch_deadline_ms = cdp_timeout_secs.saturating_sub(verify_reserve_secs).max(12) * 1000;
 
     let js = format!(
-        r#"(async () => {{
+        r#"(() => {{
+        const batch = window.__tsBatch = {{ sending: [], done: null, error: null, wake: null, acked: null }};
+        const wake = () => {{ if (batch.wake) batch.wake(); }};
+        // Resolves once the send is on record, see the loop below
+        const reportSending = (idx, anchors) => new Promise((resolve) => {{
+            batch.acked = resolve;
+            batch.sending.push({{ idx, anchors }});
+            wake();
+        }});
+        (async () => {{
             {SHARED_DOM_HELPERS}
             const specs = {specs_json};
             const preloadCid = {preload_cid_json};
@@ -809,12 +907,11 @@ pub async fn run_sidebar_batch(
                     cid.split(':').includes(preloadUid) &&
                     !selectedOther &&
                     !headerConflicts;
-                const alreadyActive =
+                const knownActive =
                     (currentActiveCid !== null && currentActiveCid === cid) ||
                     clickable.getAttribute('aria-selected') === 'true' ||
                     wrap.getAttribute('aria-selected') === 'true' ||
                     !!wrap.querySelector('[aria-selected="true"]') ||
-                    autoOpenedMatch ||
                     preloadedMatch;
 
                 const rect = clickable.getBoundingClientRect();
@@ -822,6 +919,18 @@ pub async fn run_sidebar_batch(
                     clickable.scrollIntoView({{ block: 'center' }});
                 }}
                 clickable.click();
+
+                // A matching nickname alone may be a different friend with the same name, so give the
+                // pane time to change before treating the chat that was already open as the right one.
+                const twin = autoOpenedMatch && [...document.querySelectorAll('[data-conversation-id]')].some(
+                    r => r !== wrap && r.getAttribute('data-conversation-id') !== cid &&
+                        (r.innerText || '').toLowerCase().includes(rowNick.toLowerCase())
+                );
+                const paneChanged = () =>
+                    readHeader() !== prevHeader || !!(prevLastNode && !prevLastNode.isConnected);
+                const alreadyActive =
+                    knownActive ||
+                    (autoOpenedMatch && !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500)));
 
                 const switchBudget = Math.max(400, Math.min(6000, maxWaitMs));
                 const switched = await waitUntil(document.body, () => {{
@@ -857,6 +966,7 @@ pub async fn run_sidebar_batch(
             const outMap = new Map();
             const dispatched = [];
             const tDispatchStart = performance.now();
+            let authBlocked = false;
 
             // ── Pass 1: Pipelined dispatch via MutationObserver ──
             for (let i = 0; i < specs.length; i++) {{
@@ -884,7 +994,7 @@ pub async fn run_sidebar_batch(
                     }});
                     for (const d of dispatched) {{
                         outMap.set(d.spec.idx, {{
-                            idx: d.spec.idx, status: 'failed', header: d.header,
+                            idx: d.spec.idx, status: 'unconfirmed', header: d.header,
                             error: 'Dispatched before auth/CAPTCHA abort (unverified)',
                             dispatch_ms: d.dispatchMs, verify_ms: 0
                         }});
@@ -900,7 +1010,8 @@ pub async fn run_sidebar_batch(
                         results: specs.map(s => outMap.get(s.idx)),
                         dispatch_total_ms: Math.round(performance.now() - tDispatchStart),
                         settle_ms: 0,
-                        verify_total_ms: 0
+                        verify_total_ms: 0,
+                        auth_blocked: true
                     }};
                 }}
 
@@ -910,6 +1021,30 @@ pub async fn run_sidebar_batch(
                 let notInSidebar = false;
                 let savedBaseline = null;
                 let savedSentKey = '';
+                let recheck = spec.recheck || null;
+                let recheckResult = '';
+                let clicked = false;
+
+                // Duplicate guard: true if a click of this run did send the message after all, going
+                // only by strictly newer messages than before the click
+                const alreadyArrived = () => {{
+                    const list = findMsgList();
+                    if (!savedBaseline || !list) return false;
+                    const expNorm = norm(spec.message);
+                    const multi = expNorm.includes('\n');
+                    const snip = Array.from(expNorm).slice(0, 12).join('');
+                    const hit = getNewItemsSince(list, savedBaseline).findLast(
+                        el => snip && readItemText(el, multi).includes(snip)
+                    );
+                    if (!hit) return false;
+                    const k = getItemKey(hit);
+                    if (k && !(savedBaseline.lastKeys || []).includes(k)) {{
+                        const allItems = [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')];
+                        if (isKeyUniqueIn(allItems, k)) savedSentKey = k;
+                    }}
+                    attemptOk = true;
+                    return true;
+                }};
 
                 for (let attempt = 1; attempt <= maxRetries; attempt++) {{
                     if (attempt > 1) await sleep(400);
@@ -928,32 +1063,19 @@ pub async fn run_sidebar_batch(
                         break;
                     }}
 
-                    // Retry duplicate guard: only skip resend if a strictly newer message matching snippet appeared
-                    if (savedBaseline) {{
-                        const list = findMsgList();
-                        if (list) {{
-                            const newer = getNewItemsSince(list, savedBaseline);
-                            const expNorm = norm(spec.message);
-                            const multi = expNorm.includes('\n');
-                            const snip = Array.from(expNorm).slice(0, 12).join('');
-                            const baseKeySet = new Set(savedBaseline.lastKeys || []);
-                            for (let j = newer.length - 1; j >= 0; j--) {{
-                                if (snip && readItemText(newer[j], multi).includes(snip)) {{
-                                    const k = getItemKey(newer[j]);
-                                    if (k && !baseKeySet.has(k)) {{
-                                        const allItems = [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')];
-                                        if (isKeyUniqueIn(allItems, k)) savedSentKey = k;
-                                    }}
-                                    attemptOk = true;
-                                    break;
-                                }}
-                            }}
-                            if (attemptOk) break;
-                        }}
+                    if (recheck) {{
+                        recheckResult = await recheckSent(recheck);
+                        if (recheckResult !== 'absent') break;
+                        recheck = null;
                     }}
 
-                    const sendRes = await pasteAndSubmit(spec.message);
-                    if (sendRes.baseline && !savedBaseline) savedBaseline = sendRes.baseline;
+                    if (alreadyArrived()) break;
+
+                    const sendRes = await pasteAndSubmit(
+                        spec.message,
+                        (baseline) => {{ clicked = true; return reportSending(spec.idx, stableAnchors(baseline)); }}
+                    );
+                    if (sendRes.baseline && !(savedBaseline && savedBaseline.count > 0)) savedBaseline = sendRes.baseline;
                     if (sendRes.ok) {{
                         savedSentKey = sendRes.sentKey || '';
                         attemptOk = true;
@@ -962,11 +1084,29 @@ pub async fn run_sidebar_batch(
                     lastErr = sendRes.error || 'Dispatch failed';
                     if (sendRes.terminal) break;
                 }}
+                if (!attemptOk && clicked && !notInSidebar) alreadyArrived();
 
                 const dispatchMs = Math.round(performance.now() - tItem);
-                if (notInSidebar) {{
+                if (notInSidebar && clicked) {{
+                    outMap.set(spec.idx, {{
+                        idx: spec.idx, status: 'unconfirmed', header: lastHeader,
+                        error: 'Chat disappeared from the sidebar after sending',
+                        dispatch_ms: dispatchMs, verify_ms: 0
+                    }});
+                }} else if (notInSidebar) {{
                     outMap.set(spec.idx, {{
                         idx: spec.idx, status: 'not_in_sidebar', header: '', error: '',
+                        dispatch_ms: dispatchMs, verify_ms: 0
+                    }});
+                }} else if (recheckResult === 'sent') {{
+                    outMap.set(spec.idx, {{
+                        idx: spec.idx, status: 'ok', header: lastHeader, error: '',
+                        dispatch_ms: dispatchMs, verify_ms: 0
+                    }});
+                }} else if (recheckResult === 'unknown') {{
+                    outMap.set(spec.idx, {{
+                        idx: spec.idx, status: 'unconfirmed', header: lastHeader,
+                        error: {unknown_json},
                         dispatch_ms: dispatchMs, verify_ms: 0
                     }});
                 }} else if (attemptOk) {{
@@ -1023,7 +1163,7 @@ pub async fn run_sidebar_batch(
                             for (let r = k; r < dispatched.length; r++) {{
                                 const remItem = dispatched[r];
                                 outMap.set(remItem.spec.idx, {{
-                                    idx: remItem.spec.idx, status: 'failed', header: remItem.header,
+                                    idx: remItem.spec.idx, status: 'unconfirmed', header: remItem.header,
                                     error: 'Stopped verification before batch timeout to preserve verified results',
                                     dispatch_ms: remItem.dispatchMs, verify_ms: 0
                                 }});
@@ -1032,17 +1172,18 @@ pub async fn run_sidebar_batch(
                         }}
 
                         if (isAuthBlocked()) {{
+                            authBlocked = true;
                             const errMsg = hasVisibleCaptcha()
                                 ? 'TikTok CAPTCHA/verification shown during verification'
                                 : 'TikTok login required during verification';
                             outMap.set(d.spec.idx, {{
-                                idx: d.spec.idx, status: 'auth_required', header: d.header, error: errMsg,
+                                idx: d.spec.idx, status: 'unconfirmed', header: d.header, error: errMsg,
                                 dispatch_ms: d.dispatchMs, verify_ms: Math.round(performance.now() - tV)
                             }});
                             for (let r = k + 1; r < dispatched.length; r++) {{
                                 const remItem = dispatched[r];
                                 outMap.set(remItem.spec.idx, {{
-                                    idx: remItem.spec.idx, status: 'failed', header: remItem.header,
+                                    idx: remItem.spec.idx, status: 'unconfirmed', header: remItem.header,
                                     error: 'Skipped verification due to auth/CAPTCHA abort',
                                     dispatch_ms: remItem.dispatchMs, verify_ms: 0
                                 }});
@@ -1055,7 +1196,7 @@ pub async fn run_sidebar_batch(
                             const opened = await openByCid(d.spec.cid, openBudget);
                             if (!opened.found || opened.switchFailed) {{
                                 outMap.set(d.spec.idx, {{
-                                    idx: d.spec.idx, status: 'failed', header: d.header,
+                                    idx: d.spec.idx, status: 'unconfirmed', header: d.header,
                                     error: 'Verification could not reopen chat',
                                     dispatch_ms: d.dispatchMs,
                                     verify_ms: Math.round(performance.now() - tV)
@@ -1069,7 +1210,7 @@ pub async fn run_sidebar_batch(
                             for (let r = k; r < dispatched.length; r++) {{
                                 const remItem = dispatched[r];
                                 outMap.set(remItem.spec.idx, {{
-                                    idx: remItem.spec.idx, status: 'failed', header: remItem.header,
+                                    idx: remItem.spec.idx, status: 'unconfirmed', header: remItem.header,
                                     error: 'Stopped verification before batch timeout to preserve verified results',
                                     dispatch_ms: remItem.dispatchMs, verify_ms: 0
                                 }});
@@ -1086,7 +1227,8 @@ pub async fn run_sidebar_batch(
                         const v = await waitAndVerifyCurrentChat(d.spec.message, d.baseline, d.sentKey, verifyWait);
                         outMap.set(d.spec.idx, {{
                             idx: d.spec.idx,
-                            status: v.ok ? 'ok' : 'failed',
+                            // Terminal means TikTok itself showed the message as rejected
+                            status: v.ok ? 'ok' : (v.terminal ? 'failed' : 'unconfirmed'),
                             header: d.header,
                             error: v.error || '',
                             dispatch_ms: d.dispatchMs,
@@ -1101,15 +1243,57 @@ pub async fn run_sidebar_batch(
                 results: specs.map(s => outMap.get(s.idx)),
                 dispatch_total_ms: dispatchTotalMs,
                 settle_ms: totalWaitSettleMs,
-                verify_total_ms: verifyTotalMs
+                verify_total_ms: verifyTotalMs,
+                auth_blocked: authBlocked
             }};
+        }})().then(
+            (res) => {{ batch.done = res; wake(); }},
+            (err) => {{ batch.error = String((err && err.stack) || err); wake(); }}
+        );
+        return true;
         }})()"#
     );
 
-    let val = browser
+    // The batch runs in the page while this loop waits for its reports. A send is only clicked after
+    // the next poll has told the page that it is on record, so a page reload, browser crash or
+    // timeout half way can't leave a sent message behind that nobody knows about.
+    let deadline = Instant::now() + Duration::from_secs(cdp_timeout_secs);
+    browser
         .eval_json_with_timeout(&js, Duration::from_secs(cdp_timeout_secs))
         .await?;
-    Ok(serde_json::from_value(val)?)
+    let mut seen = 0usize;
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err(anyhow!("Batch timed out after {cdp_timeout_secs}s"));
+        }
+        let poll_js = format!(
+            r#"(async () => {{
+                const b = window.__tsBatch;
+                if (!b) return {{ lost: true }};
+                if (b.acked && b.sending.length === {seen}) {{ b.acked(); b.acked = null; }}
+                if (b.sending.length <= {seen} && !b.done && !b.error) {{
+                    await new Promise((r) => {{ b.wake = r; setTimeout(r, 2000); }});
+                }}
+                return {{ sending: b.sending.slice({seen}), done: b.done, error: b.error }};
+            }})()"#
+        );
+        let progress: BatchProgress =
+            serde_json::from_value(browser.eval_json_with_timeout(&poll_js, wait).await?)?;
+        if progress.lost {
+            return Err(anyhow!("TikTok page reloaded during the batch"));
+        }
+        seen += progress.sending.len();
+        for ev in progress.sending {
+            on_sending(ev.idx, ev.anchors)?;
+        }
+        if let Some(err) = progress.error {
+            return Err(anyhow!("JS evaluation error: {err}"));
+        }
+        if let Some(done) = progress.done {
+            return Ok(done);
+        }
+    }
 }
 
 /// Fallback path for DM targets not currently present in the inbox sidebar (navigates via immutable `u=<uid>`).
@@ -1118,10 +1302,12 @@ pub async fn send_dm_via_uid_fallback(
     browser: &mut BrowserSession,
     target: &Target,
     message: &str,
+    recheck: Option<&Recheck>,
     settle_ms: u64,
     verify_delivery: bool,
     max_retries: u8,
     verbose: bool,
+    on_sending: &mut dyn FnMut(Vec<String>) -> Result<()>,
 ) -> Result<(DispatchOutcome, Option<VerifyOutcome>)> {
     let uid = target
         .user_id
@@ -1134,6 +1320,7 @@ pub async fn send_dm_via_uid_fallback(
             )
         })?;
 
+    let mut recheck = recheck.cloned();
     let mut last_result = (
         DispatchOutcome {
             submitted: false,
@@ -1268,6 +1455,47 @@ pub async fn send_dm_via_uid_fallback(
             continue;
         }
 
+        // Read the chat first: `on_sending` has to put the send on record before it happens
+        let recheck_json = serde_json::to_string(&recheck)?;
+        let look = browser
+            .eval_json(&format!(
+                r#"(async () => {{
+                    {SHARED_DOM_HELPERS}
+                    const recheck = {recheck_json};
+                    const earlier = recheck ? await recheckSent(recheck) : 'absent';
+                    await waitUntil(document.body, () => readBaseline().count > 0, 3000);
+                    return {{ earlier, anchors: stableAnchors(readBaseline()) }};
+                }})()"#
+            ))
+            .await?;
+        let earlier = look.get("earlier").and_then(|x| x.as_str());
+        if earlier != Some("absent") {
+            let verified = earlier == Some("sent");
+            return Ok((
+                DispatchOutcome {
+                    submitted: true,
+                    error: None,
+                    auth_required: false,
+                },
+                Some(VerifyOutcome {
+                    verified,
+                    rejected: false,
+                    error: (!verified).then(|| EARLIER_SEND_UNKNOWN.into()),
+                }),
+            ));
+        }
+        let anchors: Vec<String> = look
+            .get("anchors")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        // A retry of this very send looks for it first
+        recheck = Some(Recheck {
+            message: message.to_string(),
+            anchors: Vec::clone(&anchors),
+        })
+        .filter(|r| !r.anchors.is_empty());
+        on_sending(anchors)?;
+
         let msg_json = serde_json::to_string(message)?;
         let verify_flag = if verify_delivery { "true" } else { "false" };
         let send_and_verify = format!(
@@ -1285,7 +1513,7 @@ pub async fn send_dm_via_uid_fallback(
                 }}
                 const v = await waitAndVerifyCurrentChat({msg_json}, res.baseline || {{ count: 0, lastKey: '', lastKeys: [], sig: '' }}, res.sentKey || '', 1200);
                 // Once submitted, never retry-send to avoid duplicate messages
-                return {{ submitted: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok }};
+                return {{ submitted: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok, rejected: !v.ok && v.terminal }};
             }})()"#
         );
 
@@ -1317,6 +1545,7 @@ pub async fn send_dm_via_uid_fallback(
         let v_out = if submitted {
             Some(VerifyOutcome {
                 verified,
+                rejected: v.get("rejected").and_then(|x| x.as_bool()).unwrap_or(false),
                 error: if !verified { err } else { None },
             })
         } else {
@@ -1495,5 +1724,265 @@ mod tests {
         assert!(!is_transient_nav_error(&anyhow!(
             "SyntaxError: unexpected token"
         )));
+    }
+
+    // The tests below drive a real headless browser against tests/mock_inbox.html. They are skipped
+    // on a machine without Chrome, Edge, Chromium or Brave.
+
+    const ALICE: &str = "0:1:100:201";
+    const BOB: &str = "0:1:100:202";
+    const CARA: &str = "0:1:100:203";
+
+    struct Mock {
+        browser: BrowserSession,
+        dir: std::path::PathBuf,
+    }
+
+    impl Mock {
+        async fn open(name: &str, setup: &str) -> Option<Self> {
+            if let Err(err) = crate::cdp::find_browser(None) {
+                eprintln!("skipped: {err}");
+                return None;
+            }
+            let dir = std::env::temp_dir().join(format!("ts_mock_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let page = dir.join("inbox.html");
+            std::fs::write(&page, include_str!("../tests/mock_inbox.html")).unwrap();
+            let profile = dir.join("profile");
+            #[cfg(unix)]
+            {
+                // What a killed browser leaves behind in a profile that came from another computer
+                std::fs::create_dir_all(&profile).unwrap();
+                let lock = profile.join("SingletonLock");
+                let _ = std::os::unix::fs::symlink("some-other-host-4242", lock);
+            }
+            let mut browser = BrowserSession::launch(&profile, true, None, false)
+                .await
+                .unwrap();
+            let url = format!(
+                "file:///{}",
+                page.display()
+                    .to_string()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+            );
+            browser.navigate(&url).await.unwrap();
+            for _ in 0..100 {
+                let ready = browser
+                    .eval_json(
+                        "document.readyState === 'complete' && typeof addChat === 'function'",
+                    )
+                    .await;
+                if matches!(ready, Ok(serde_json::Value::Bool(true))) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            browser
+                .eval_json(&format!("{setup}; true"))
+                .await
+                .expect("mock setup");
+            Some(Self { browser, dir })
+        }
+
+        async fn send(
+            &mut self,
+            targets: &[(&str, Option<Recheck>)],
+            time_left: u64,
+        ) -> (Result<BatchRunResponse>, Vec<(usize, Vec<String>)>) {
+            let specs: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .map(|(idx, (cid, recheck))| BatchTargetSpec {
+                    idx,
+                    cid: cid.to_string(),
+                    message: "🔥".into(),
+                    recheck: recheck.clone(),
+                })
+                .collect();
+            let mut sending = Vec::new();
+            let res = run_sidebar_batch(
+                &mut self.browser,
+                &specs,
+                None,
+                None,
+                0,
+                300,
+                true,
+                2,
+                Duration::from_secs(time_left),
+                &mut |idx, anchors| {
+                    sending.push((idx, anchors));
+                    Ok(())
+                },
+            )
+            .await;
+            (res, sending)
+        }
+
+        async fn sends(&mut self, cid: &str) -> u64 {
+            let js = format!("chats['{cid}'].sends");
+            self.browser.eval_json(&js).await.unwrap().as_u64().unwrap()
+        }
+
+        async fn close(self) {
+            self.browser.close(false).await;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn statuses(res: &Result<BatchRunResponse>) -> Vec<&str> {
+        let results = &res.as_ref().expect("batch result").results;
+        results.iter().map(|r| r.status.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn batch_tells_sent_rejected_and_unconfirmed_apart() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addChat('{BOB}', 'Bob', {{ behaviour: 'rejected' }}); \
+             addChat('{CARA}', 'Cara', {{ behaviour: 'vanish' }})"
+        );
+        let Some(mut mock) = Mock::open("status", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock
+            .send(&[(ALICE, None), (BOB, None), (CARA, None)], 90)
+            .await;
+        assert_eq!(statuses(&res), ["ok", "failed", "unconfirmed"]);
+        // Every click was reported, with the IDs of the messages that were there before it
+        assert_eq!(sending.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(sending.iter().all(|s| s.1.len() == 3));
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn captcha_after_sending_leaves_messages_unconfirmed_not_failed() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addChat('{BOB}', 'Bob', {{ behaviour: 'captcha' }}); \
+             addChat('{CARA}', 'Cara')"
+        );
+        let Some(mut mock) = Mock::open("captcha", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock
+            .send(&[(ALICE, None), (BOB, None), (CARA, None)], 90)
+            .await;
+        assert_eq!(
+            statuses(&res),
+            ["unconfirmed", "unconfirmed", "auth_required"]
+        );
+        assert!(res.unwrap().auth_blocked);
+        assert_eq!(sending.len(), 2);
+        assert_eq!(mock.sends(CARA).await, 0);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn sends_stay_on_record_when_the_page_reloads_half_way() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addChat('{BOB}', 'Bob', {{ behaviour: 'reload' }}); \
+             addChat('{CARA}', 'Cara', {{ openDelay: 1000 }})"
+        );
+        let Some(mut mock) = Mock::open("reload", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock
+            .send(&[(ALICE, None), (BOB, None), (CARA, None)], 90)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(sending.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn recheck_resends_only_when_the_earlier_message_is_missing() {
+        let recheck = |anchor: &str| {
+            Some(Recheck {
+                message: "🔥".into(),
+                anchors: vec![anchor.to_string()],
+            })
+        };
+        // Per chat the first three messages are older history, and the third one is the anchor
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addMessage('{ALICE}', '🔥'); \
+             addChat('{BOB}', 'Bob'); addMessage('{BOB}', 'you there?', false); \
+             addChat('{CARA}', 'Cara'); addMessage('{CARA}', '🔥', false)"
+        );
+        let Some(mut mock) = Mock::open("recheck", &setup).await else {
+            return;
+        };
+        let mut anchors = Vec::new();
+        for cid in [ALICE, BOB, CARA] {
+            let js = format!("'dom:' + chats['{cid}'].messages[2].id");
+            let v = mock.browser.eval_json(&js).await.unwrap();
+            anchors.push(v.as_str().unwrap().to_string());
+        }
+        let (res, sending) = mock
+            .send(
+                &[
+                    (ALICE, recheck(&anchors[0])),
+                    (BOB, recheck(&anchors[1])),
+                    (CARA, recheck(&anchors[2])),
+                ],
+                90,
+            )
+            .await;
+        // Alice has it, Bob does not, and Cara only has the friend's own 🔥
+        assert_eq!(statuses(&res), ["ok", "ok", "unconfirmed"]);
+        assert_eq!(sending.len(), 1);
+        assert_eq!(mock.sends(ALICE).await, 0);
+        assert_eq!(mock.sends(BOB).await, 1);
+        assert_eq!(mock.sends(CARA).await, 0);
+
+        // Line breaks inside the message don't get in the way
+        let js = format!("addMessage('{ALICE}', 'Hi!\\nstreak time'); true");
+        mock.browser.eval_json(&js).await.unwrap();
+        let multiline = Some(Recheck {
+            message: "Hi!\nstreak time".into(),
+            anchors: vec![anchors[0].clone()],
+        });
+        let (res, _) = mock.send(&[(ALICE, multiline)], 90).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(mock.sends(ALICE).await, 0);
+
+        // No usable anchor means no way to tell, so nothing is sent
+        let lost = Some(Recheck {
+            message: "🔥".into(),
+            anchors: vec!["dom:7999999999999999999".into()],
+        });
+        let (res, sending) = mock.send(&[(BOB, lost)], 90).await;
+        assert_eq!(statuses(&res), ["unconfirmed"]);
+        assert!(sending.is_empty());
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn old_history_loading_late_is_not_taken_for_the_new_message() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice', {{ behaviour: 'stuck', historyDelay: 2000 }}); \
+             addChat('{BOB}', 'Bob', {{ behaviour: 'vanish', historyDelay: 6000 }})"
+        );
+        let Some(mut mock) = Mock::open("late", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(ALICE, None), (BOB, None)], 120).await;
+        // Both chats hold yesterday's identical 🔥, which must not count as today's
+        assert_eq!(statuses(&res), ["failed", "unconfirmed"]);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn same_nickname_waits_for_the_right_chat() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alex'); addChat('{BOB}', 'Alex', {{ openDelay: 700 }}); show('{ALICE}')"
+        );
+        let Some(mut mock) = Mock::open("nick", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(BOB, None)], 90).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(mock.sends(ALICE).await, 0);
+        assert_eq!(mock.sends(BOB).await, 1);
+        mock.close().await;
     }
 }

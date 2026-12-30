@@ -320,6 +320,9 @@ pub struct Target {
 fn is_false(v: &bool) -> bool {
     !*v
 }
+fn is_true(v: &bool) -> bool {
+    *v
+}
 fn is_zero(v: &i32) -> bool {
     *v == 0
 }
@@ -818,6 +821,12 @@ pub struct SentRecord {
     pub date: String,
     pub time: String,
     pub message: String,
+    /// `false` while a message was sent but its delivery is not confirmed yet.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub confirmed: bool,
+    /// IDs of the last messages in the chat right before an unconfirmed send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
