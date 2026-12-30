@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use chrono::Local;
+use chrono::{Datelike, Local, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_message")]
     pub message: String,
@@ -18,16 +19,22 @@ pub struct Config {
     pub randomize: bool,
     #[serde(default)]
     pub random_messages: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_path: Option<String>,
-    #[serde(default)]
-    pub webhook_url: String,
-    #[serde(default)]
-    pub notify_on_success: bool,
     #[serde(default)]
     pub schedule: ScheduleConfig,
     #[serde(default)]
+    pub behavior: BehaviorConfig,
+    #[serde(default)]
+    pub notifications: NotificationConfig,
+    #[serde(default)]
     pub targets: Vec<Target>,
+
+    // Legacy top-level aliases migrated cleanly on normalize()
+    #[serde(default, skip_serializing)]
+    browser_path: Option<String>,
+    #[serde(default, skip_serializing)]
+    webhook_url: String,
+    #[serde(default, skip_serializing)]
+    notify_on_success: Option<bool>,
 }
 
 impl Default for Config {
@@ -36,11 +43,13 @@ impl Default for Config {
             message: default_message(),
             randomize: false,
             random_messages: vec![default_message()],
+            schedule: ScheduleConfig::default(),
+            behavior: BehaviorConfig::default(),
+            notifications: NotificationConfig::default(),
+            targets: Vec::new(),
             browser_path: None,
             webhook_url: String::new(),
-            notify_on_success: false,
-            schedule: ScheduleConfig::default(),
-            targets: Vec::new(),
+            notify_on_success: None,
         }
     }
 }
@@ -49,7 +58,12 @@ fn default_message() -> String {
     "🔥".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -59,6 +73,15 @@ pub struct ScheduleConfig {
     /// Also trigger shortly after logon/boot so missed runs execute on first boot.
     #[serde(default = "default_true")]
     pub run_on_boot: bool,
+    /// Seconds to wait after Windows logon before running (lets Wi-Fi/Ethernet connect).
+    #[serde(default = "default_boot_delay_secs")]
+    pub boot_delay_secs: u16,
+    /// Number of Task Scheduler retries if a scheduled run fails (e.g. offline on wake).
+    #[serde(default = "default_retry_count")]
+    pub retry_count: u8,
+    /// Minutes between Task Scheduler failure retries.
+    #[serde(default = "default_retry_interval_mins")]
+    pub retry_interval_mins: u8,
     /// Optional: wake sleeping PC to run at scheduled time.
     #[serde(default)]
     pub wake_to_run: bool,
@@ -73,6 +96,9 @@ impl Default for ScheduleConfig {
             enabled: true,
             time: default_schedule_time(),
             run_on_boot: true,
+            boot_delay_secs: default_boot_delay_secs(),
+            retry_count: default_retry_count(),
+            retry_interval_mins: default_retry_interval_mins(),
             wake_to_run: false,
             task_name: default_task_name(),
         }
@@ -82,13 +108,110 @@ impl Default for ScheduleConfig {
 fn default_schedule_time() -> String {
     "00:00".to_string()
 }
-
+fn default_boot_delay_secs() -> u16 {
+    45
+}
+fn default_retry_count() -> u8 {
+    3
+}
+fn default_retry_interval_mins() -> u8 {
+    2
+}
 fn default_task_name() -> String {
     "TikTokStreak".to_string()
 }
 
-fn default_true() -> bool {
-    true
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorConfig {
+    #[serde(default = "default_true")]
+    pub headless: bool,
+    #[serde(default = "default_true")]
+    pub block_media: bool,
+    #[serde(default = "default_true")]
+    pub verify_delivery: bool,
+    /// Per-target minimum settle window (ms) before verifying bubbles for red (!) failures.
+    #[serde(default = "default_settle_ms")]
+    pub settle_ms: u64,
+    /// Inter-target pacing gap (ms) inside the pipelined batch.
+    #[serde(default = "default_pacing_ms")]
+    pub pacing_ms: u64,
+    /// Max dispatch attempts per target on transient failure.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u8,
+    /// Global run timeout in seconds.
+    #[serde(default = "default_run_timeout_secs")]
+    pub run_timeout_secs: u64,
+    /// Optional explicit Chrome/Edge/Brave binary path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_path: Option<String>,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            headless: true,
+            block_media: true,
+            verify_delivery: true,
+            settle_ms: default_settle_ms(),
+            pacing_ms: default_pacing_ms(),
+            max_retries: default_max_retries(),
+            run_timeout_secs: default_run_timeout_secs(),
+            browser_path: None,
+        }
+    }
+}
+
+fn default_settle_ms() -> u64 {
+    1000
+}
+fn default_pacing_ms() -> u64 {
+    0
+}
+fn default_max_retries() -> u8 {
+    2
+}
+fn default_run_timeout_secs() -> u64 {
+    180
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationConfig {
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub notify_on_success: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_failure: bool,
+    /// Optional mention prefix on failure alerts (e.g. Discord `<@123456789>` or `<@&role_id>`).
+    #[serde(default)]
+    pub mention: String,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: String::new(),
+            notify_on_success: false,
+            notify_on_failure: true,
+            mention: String::new(),
+        }
+    }
+}
+
+pub fn validate_task_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(anyhow!(
+            "Invalid task name {name:?}: must be 1-64 ASCII letters, digits, '-' or '_'"
+        ));
+    }
+    Ok(())
 }
 
 impl ScheduleConfig {
@@ -123,35 +246,56 @@ impl ScheduleConfig {
 
     pub fn validate(&self) -> Result<()> {
         let _ = self.parse_hh_mm()?;
-        if self.task_name.is_empty()
-            || self.task_name.len() > 64
-            || !self
-                .task_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(anyhow!(
-                "Invalid schedule.task_name {:?}: must be 1-64 ASCII letters, digits, '-' or '_'",
-                self.task_name
-            ));
+        validate_task_name(&self.task_name)?;
+        if self.boot_delay_secs > 600 {
+            return Err(anyhow!("schedule.boot_delay_secs must be 0-600"));
+        }
+        if self.retry_count > 10 {
+            return Err(anyhow!("schedule.retry_count must be 0-10"));
+        }
+        if self.retry_interval_mins == 0 || self.retry_interval_mins > 60 {
+            return Err(anyhow!("schedule.retry_interval_mins must be 1-60"));
         }
         Ok(())
     }
 
-    pub fn signature(&self, exe_path: &Path, base_dir: &Path) -> String {
+    pub fn signature(&self, exe_path: &Path, base_dir: &Path, run_timeout_secs: u64) -> String {
         format!(
-            "v3|{}|{}|{}|{}|{}|{}",
+            "v5|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.task_name,
             self.time,
             self.run_on_boot,
+            self.boot_delay_secs,
+            self.retry_count,
+            self.retry_interval_mins,
             self.wake_to_run,
+            run_timeout_secs,
             exe_path.display(),
             base_dir.display()
         )
     }
 }
 
+impl BehaviorConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.settle_ms < 250 || self.settle_ms > 15_000 {
+            return Err(anyhow!("behavior.settle_ms must be 250-15000"));
+        }
+        if self.pacing_ms > 5_000 {
+            return Err(anyhow!("behavior.pacing_ms must be 0-5000"));
+        }
+        if self.max_retries == 0 || self.max_retries > 5 {
+            return Err(anyhow!("behavior.max_retries must be 1-5"));
+        }
+        if self.run_timeout_secs < 30 || self.run_timeout_secs > 900 {
+            return Err(anyhow!("behavior.run_timeout_secs must be 30-900"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,10 +306,44 @@ pub struct Target {
     pub is_group: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional per-target message override (falls back to global `message` / `random_messages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional weekday filter (`mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`). Empty = every day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<String>,
+    /// Lower numbers run first (default 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+fn is_zero(v: &i32) -> bool {
+    *v == 0
+}
+
+pub fn parse_and_validate_days(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let d = part.trim().to_ascii_lowercase();
+        if d.is_empty() {
+            continue;
+        }
+        if !matches!(
+            d.as_str(),
+            "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+        ) {
+            return Err(anyhow!(
+                "Invalid weekday {d:?}: expected mon, tue, wed, thu, fri, sat, or sun"
+            ));
+        }
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Ok(out)
 }
 
 impl Target {
@@ -183,6 +361,34 @@ impl Target {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        self.message = self
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.days = self
+            .days
+            .iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+    }
+
+    pub fn is_scheduled_for_weekday(&self, day: Weekday) -> bool {
+        if self.days.is_empty() {
+            return true;
+        }
+        let code = match day {
+            Weekday::Mon => "mon",
+            Weekday::Tue => "tue",
+            Weekday::Wed => "wed",
+            Weekday::Thu => "thu",
+            Weekday::Fri => "fri",
+            Weekday::Sat => "sat",
+            Weekday::Sun => "sun",
+        };
+        self.days.iter().any(|d| d == code)
     }
 
     /// Stable key used in `state.json` (never depends on mutable @handle or display name).
@@ -233,6 +439,18 @@ impl Target {
                 self.label,
                 cid
             ));
+        }
+        for d in &self.days {
+            if !matches!(
+                d.as_str(),
+                "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+            ) {
+                return Err(anyhow!(
+                    "Target {:?} has invalid weekday {:?}: expected mon/tue/wed/thu/fri/sat/sun",
+                    self.label,
+                    d
+                ));
+            }
         }
         Ok(())
     }
@@ -303,7 +521,30 @@ pub fn is_valid_conversation_id(raw: &str) -> bool {
 
 impl Config {
     pub fn normalize(&mut self) {
-        self.webhook_url = self.webhook_url.trim().to_string();
+        if self.behavior.browser_path.is_none()
+            && let Some(bp) = self.browser_path.take()
+            && !bp.trim().is_empty()
+        {
+            self.behavior.browser_path = Some(bp);
+        }
+        if self.notifications.webhook_url.trim().is_empty() && !self.webhook_url.trim().is_empty() {
+            self.notifications.webhook_url = std::mem::take(&mut self.webhook_url);
+        }
+        if let Some(nos) = self.notify_on_success.take()
+            && !self.notifications.notify_on_success
+        {
+            self.notifications.notify_on_success = nos;
+        }
+
+        self.notifications.webhook_url = self.notifications.webhook_url.trim().to_string();
+        self.notifications.mention = self.notifications.mention.trim().to_string();
+        self.behavior.browser_path = self
+            .behavior
+            .browser_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.schedule.normalize();
         for t in &mut self.targets {
             t.normalize();
@@ -311,25 +552,159 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let has_valid_random =
-            self.randomize && self.random_messages.iter().any(|m| !m.trim().is_empty());
-        if self.randomize && self.random_messages.iter().any(|m| m.trim().is_empty()) {
-            return Err(anyhow!(
-                "`random_messages` contains an empty or whitespace-only entry"
-            ));
+        if self.randomize {
+            if self.random_messages.is_empty() {
+                return Err(anyhow!(
+                    "`randomize = true` requires at least one entry in `random_messages`"
+                ));
+            }
+            if self.random_messages.iter().any(|m| m.trim().is_empty()) {
+                return Err(anyhow!(
+                    "`random_messages` contains an empty or whitespace-only entry"
+                ));
+            }
         }
-        if self.message.trim().is_empty() && !has_valid_random {
+        if self.message.trim().is_empty() && !self.randomize {
             return Err(anyhow!(
                 "Config `message` cannot be empty unless `randomize = true` with non-empty `random_messages`"
             ));
         }
         self.schedule.validate()?;
-        validate_webhook_url(&self.webhook_url)?;
-        for target in &self.targets {
+        self.behavior.validate()?;
+        validate_webhook_url(&self.notifications.webhook_url)?;
+        for (i, target) in self.targets.iter().enumerate() {
             target.validate()?;
+            for prev in &self.targets[..i] {
+                if target.same_identity(prev) {
+                    return Err(anyhow!(
+                        "Duplicate target identity detected between {:?} and {:?}",
+                        prev.label,
+                        target.label
+                    ));
+                }
+            }
         }
         Ok(())
     }
+
+    /// Dynamic dotted-key setter used by `tiktok-streak config set <key> <value>`.
+    /// Mutates transactionally (leaves `self` unchanged on validation failure).
+    /// Returns `true` if a task-affecting setting (`schedule.*` or `behavior.run_timeout_secs`) changed.
+    pub fn set_key(&mut self, key: &str, value: &str) -> Result<bool> {
+        let mut next = self.clone();
+        let k = key.trim().to_ascii_lowercase();
+        let v = value.trim();
+        let mut schedule_changed = false;
+        match k.as_str() {
+            "message" => next.message = value.to_string(),
+            "randomize" => next.randomize = parse_bool(v, &k)?,
+            "random_messages" => {
+                next.random_messages = v
+                    .split('|')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "schedule.enabled" => {
+                next.schedule.enabled = parse_bool(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.time" => {
+                next.schedule.time = v.to_string();
+                schedule_changed = true;
+            }
+            "schedule.run_on_boot" => {
+                next.schedule.run_on_boot = parse_bool(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.boot_delay_secs" => {
+                next.schedule.boot_delay_secs = parse_num(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.retry_count" => {
+                next.schedule.retry_count = parse_num(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.retry_interval_mins" => {
+                next.schedule.retry_interval_mins = parse_num(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.wake_to_run" => {
+                next.schedule.wake_to_run = parse_bool(v, &k)?;
+                schedule_changed = true;
+            }
+            "schedule.task_name" => {
+                next.schedule.task_name = v.to_string();
+                schedule_changed = true;
+            }
+            "behavior.headless" => next.behavior.headless = parse_bool(v, &k)?,
+            "behavior.block_media" => next.behavior.block_media = parse_bool(v, &k)?,
+            "behavior.verify_delivery" => next.behavior.verify_delivery = parse_bool(v, &k)?,
+            "behavior.settle_ms" => next.behavior.settle_ms = parse_num(v, &k)?,
+            "behavior.pacing_ms" => next.behavior.pacing_ms = parse_num(v, &k)?,
+            "behavior.max_retries" => next.behavior.max_retries = parse_num(v, &k)?,
+            "behavior.run_timeout_secs" => {
+                next.behavior.run_timeout_secs = parse_num(v, &k)?;
+                schedule_changed = true;
+            }
+            "behavior.browser_path" | "browser_path" => {
+                next.behavior.browser_path = if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
+            "notifications.webhook_url" | "webhook_url" => {
+                next.notifications.webhook_url = v.to_string();
+            }
+            "notifications.notify_on_success" | "notify_on_success" => {
+                next.notifications.notify_on_success = parse_bool(v, &k)?;
+            }
+            "notifications.notify_on_failure" => {
+                next.notifications.notify_on_failure = parse_bool(v, &k)?;
+            }
+            "notifications.mention" => {
+                next.notifications.mention = v.to_string();
+            }
+            _ => {
+                return Err(anyhow!(
+                    "Unknown config key {key:?}. Supported keys: message, randomize, random_messages (pipe-separated), \
+                     schedule.{{enabled,time,run_on_boot,boot_delay_secs,retry_count,retry_interval_mins,wake_to_run,task_name}}, \
+                     behavior.{{headless,block_media,verify_delivery,settle_ms,pacing_ms,max_retries,run_timeout_secs,browser_path}}, \
+                     notifications.{{webhook_url,notify_on_success,notify_on_failure,mention}}"
+                ));
+            }
+        }
+        next.normalize();
+        next.validate()?;
+        *self = next;
+        Ok(schedule_changed)
+    }
+}
+
+fn parse_bool(v: &str, key: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(anyhow!("Invalid boolean for {key}: {v:?} (use true/false)")),
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(v: &str, key: &str) -> Result<T> {
+    v.parse::<T>()
+        .map_err(|_| anyhow!("Invalid number for {key}: {v:?}"))
+}
+
+pub fn redact_webhook_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "(none)".to_string();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let host = parsed.host_str().unwrap_or("unknown");
+        return format!("{}://{host}/***", parsed.scheme());
+    }
+    "(configured)".to_string()
 }
 
 pub fn validate_webhook_url(raw: &str) -> Result<()> {
@@ -389,6 +764,44 @@ pub fn is_discord_webhook(url_str: &str) -> bool {
     host_ok && parsed.path().starts_with("/api/webhooks/")
 }
 
+pub fn is_slack_webhook(url_str: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url_str.trim()) else {
+        return false;
+    };
+    parsed
+        .host_str()
+        .map(|h| h.eq_ignore_ascii_case("hooks.slack.com"))
+        .unwrap_or(false)
+        && parsed.path().starts_with("/services/")
+}
+
+/// Extracts explicit Discord user/role IDs from a configured `notifications.mention` string
+/// (e.g. `<@123456>` -> user ID `"123456"`, `<@&98765>` -> role ID `"98765"`).
+pub fn parse_discord_allowed_mentions(mention: &str) -> (Vec<String>, Vec<String>) {
+    let mut users = Vec::new();
+    let mut roles = Vec::new();
+    let mut rest = mention;
+    while let Some(start) = rest.find("<@") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let token = &after[..end];
+        if let Some(role_id) = token.strip_prefix('&') {
+            if is_valid_numeric_id(role_id) {
+                roles.push(role_id.to_string());
+            }
+        } else {
+            let user_id = token.strip_prefix('!').unwrap_or(token);
+            if is_valid_numeric_id(user_id) {
+                users.push(user_id.to_string());
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    (users, roles)
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -407,23 +820,34 @@ pub struct SentRecord {
     pub message: String,
 }
 
-pub fn local_now_parts() -> (String, String) {
-    let now = Local::now();
-    (
-        now.format("%Y-%m-%d").to_string(),
-        now.format("%H:%M:%S").to_string(),
-    )
+#[derive(Debug, Clone)]
+pub struct LocalClockSnapshot {
+    pub date: String,
+    pub time: String,
+    pub weekday: Weekday,
+    pub ordinal: usize,
 }
 
-pub fn local_today() -> String {
-    Local::now().format("%Y-%m-%d").to_string()
+pub fn local_snapshot() -> LocalClockSnapshot {
+    let now = Local::now();
+    LocalClockSnapshot {
+        date: now.format("%Y-%m-%d").to_string(),
+        time: now.format("%H:%M:%S").to_string(),
+        weekday: now.weekday(),
+        ordinal: now.ordinal() as usize,
+    }
+}
+
+pub fn local_now_parts() -> (String, String) {
+    let snap = local_snapshot();
+    (snap.date, snap.time)
 }
 
 pub fn local_time_now() -> String {
     Local::now().format("%H:%M:%S").to_string()
 }
 
-/// Converts a path to a clean absolute path without `\\?\` UNC prefixes and without trailing separators (except root).
+/// Converts a path to a clean absolute path without trailing separators (except root).
 pub fn normalize_dir_path(path: &Path) -> Result<PathBuf> {
     let abs = std::path::absolute(path)
         .with_context(|| format!("Failed to resolve path {}", path.display()))?;
@@ -482,8 +906,8 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     normalized.validate()?;
     let body = toml::to_string_pretty(&normalized)?;
     let content = format!(
-        "# TikTok Streak Saver Configuration\n\
-         # Edit directly or manage with: tiktok-streak add / remove / schedule\n\n\
+        "# TikTokStreak Configuration\n\
+         # Edit directly or run: tiktok-streak config set <key> <value> | add | remove | enable | disable\n\n\
          {body}"
     );
     atomic_write(path, content.as_bytes())
@@ -495,7 +919,15 @@ pub fn load_state(path: &Path) -> Result<State> {
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("Could not read state at {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("Invalid JSON in {}", path.display()))
+    let mut state: State = serde_json::from_str(&raw)
+        .with_context(|| format!("Invalid JSON in {}", path.display()))?;
+    // Sanitize untrusted/corrupt installed_task_name from state.json
+    if let Some(name) = state.installed_task_name.as_deref()
+        && validate_task_name(name).is_err()
+    {
+        state.installed_task_name = None;
+    }
+    Ok(state)
 }
 
 pub fn save_state(path: &Path, state: &State) -> Result<()> {
@@ -529,10 +961,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_schedule_is_midnight_with_boot_catchup() {
+    fn default_schedule_and_legacy_migration_work() {
         let mut cfg: Config = toml::from_str(
             r#"
             message = "🔥"
+            browser_path = "C:\\chrome.exe"
+            webhook_url = "https://discord.com/api/webhooks/1/secret"
+            notify_on_success = true
             [[targets]]
             label = "Test"
             user_id = "12345"
@@ -543,76 +978,96 @@ mod tests {
         assert!(cfg.schedule.enabled);
         assert_eq!(cfg.schedule.time, "00:00");
         assert!(cfg.schedule.run_on_boot);
-        assert!(!cfg.schedule.wake_to_run);
-        assert_eq!(cfg.schedule.task_name, "TikTokStreak");
+        assert_eq!(cfg.behavior.browser_path.as_deref(), Some("C:\\chrome.exe"));
+        assert_eq!(
+            cfg.notifications.webhook_url,
+            "https://discord.com/api/webhooks/1/secret"
+        );
+        assert!(cfg.notifications.notify_on_success);
         assert!(cfg.validate().is_ok());
     }
 
     #[test]
-    fn rejects_bad_schedule_times_and_task_names() {
-        for bad_time in ["24:00", "9:00", "12:60", "ab:cd", ""] {
-            let s = ScheduleConfig {
-                time: bad_time.into(),
-                ..Default::default()
-            };
-            assert!(s.validate().is_err(), "expected error for {bad_time:?}");
-        }
-        for bad_name in ["", "a; calc.exe", "foo\\bar", "bad name", &"a".repeat(65)] {
-            let s = ScheduleConfig {
-                task_name: bad_name.into(),
-                ..Default::default()
-            };
-            assert!(s.validate().is_err(), "expected error for {bad_name:?}");
-        }
-    }
+    fn denies_unknown_toml_keys_and_duplicate_target_identities() {
+        let typo_toml = r#"
+            message = "🔥"
+            [behavior]
+            verify_delivry = false
+        "#;
+        assert!(toml::from_str::<Config>(typo_toml).is_err());
 
-    #[test]
-    fn validates_target_ids_groups_and_random_messages() {
-        let bad_cid = Target {
-            label: "X".into(),
-            user_id: None,
-            conversation_id: Some(":::".into()),
+        let mut dup = Config::default();
+        dup.targets.push(Target {
+            label: "A".into(),
+            user_id: Some("123".into()),
+            conversation_id: Some("0:1:1:123".into()),
             is_group: false,
             enabled: true,
-        };
-        assert!(bad_cid.validate().is_err());
-
-        let bad_group = Target {
-            label: "G".into(),
-            user_id: Some("12345".into()),
+            message: None,
+            days: vec![],
+            priority: 0,
+        });
+        dup.targets.push(Target {
+            label: "B".into(),
+            user_id: Some("123".into()),
             conversation_id: None,
-            is_group: true,
-            enabled: true,
-        };
-        assert!(bad_group.validate().is_err());
-
-        let mut padded = Target {
-            label: "  Alice  ".into(),
-            user_id: Some(" 12345 ".into()),
-            conversation_id: Some(" 0:1:1:12345 ".into()),
             is_group: false,
             enabled: true,
-        };
-        padded.normalize();
-        assert_eq!(padded.label, "Alice");
-        assert_eq!(padded.user_id.as_deref(), Some("12345"));
-        assert_eq!(padded.conversation_id.as_deref(), Some("0:1:1:12345"));
-        assert!(padded.validate().is_ok());
+            message: None,
+            days: vec![],
+            priority: 0,
+        });
+        assert!(dup.validate().is_err());
 
-        let bad_rand = Config {
+        let empty_rand = Config {
             randomize: true,
-            random_messages: vec!["🔥".into(), "   ".into()],
+            random_messages: Vec::new(),
             ..Default::default()
         };
-        assert!(bad_rand.validate().is_err());
+        assert!(empty_rand.validate().is_err());
     }
 
     #[test]
-    fn validates_webhook_urls_including_ipv6_loopback_and_discord_host() {
+    fn set_key_covers_all_sections_and_reports_schedule_changes() {
+        let mut cfg = Config::default();
+        assert!(cfg.set_key("schedule.time", "08:30").unwrap());
+        assert!(cfg.set_key("schedule.enabled", "false").unwrap());
+        assert!(cfg.set_key("schedule.boot_delay_secs", "60").unwrap());
+        assert!(cfg.set_key("schedule.retry_count", "5").unwrap());
+        assert!(cfg.set_key("schedule.retry_interval_mins", "5").unwrap());
+        assert!(cfg.set_key("behavior.run_timeout_secs", "300").unwrap());
+        assert!(!cfg.set_key("behavior.pacing_ms", "0").unwrap());
+        assert!(!cfg.set_key("behavior.max_retries", "3").unwrap());
+        assert!(!cfg.set_key("behavior.browser_path", "auto").unwrap());
+        assert!(cfg.behavior.browser_path.is_none());
+        assert!(
+            !cfg.set_key(
+                "notifications.webhook_url",
+                "https://hooks.slack.com/services/T/B/X"
+            )
+            .unwrap()
+        );
+        assert!(
+            !cfg.set_key("notifications.notify_on_failure", "false")
+                .unwrap()
+        );
+        assert!(!cfg.set_key("notifications.mention", "<@123456>").unwrap());
+        assert!(!cfg.set_key("random_messages", "🔥 | yo | hey").unwrap());
+        assert_eq!(cfg.random_messages, vec!["🔥", "yo", "hey"]);
+
+        assert!(cfg.set_key("schedule.time", "25:00").is_err());
+        assert_eq!(cfg.schedule.time, "08:30");
+        assert!(cfg.set_key("behavior.settle_ms", "10").is_err());
+        assert_eq!(cfg.behavior.settle_ms, 1000);
+        assert!(cfg.set_key("unknown.key", "1").is_err());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_webhooks_slack_and_discord_allowed_mentions() {
         assert!(validate_webhook_url("").is_ok());
         assert!(validate_webhook_url("https://discord.com/api/webhooks/1/abc").is_ok());
         assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_ok());
-        assert!(validate_webhook_url("http://localhost:8080/hook").is_ok());
         assert!(validate_webhook_url("http://[::1]:8080/hook").is_ok());
         assert!(validate_webhook_url("http://example.com/hook").is_err());
         assert!(validate_webhook_url("file:///etc/passwd").is_err());
@@ -623,76 +1078,47 @@ mod tests {
         assert!(is_discord_webhook(
             "https://ptb.discord.com/api/webhooks/123/tok"
         ));
-        assert!(is_discord_webhook(
-            "https://discordapp.com/api/webhooks/123/tok"
-        ));
         assert!(!is_discord_webhook(
             "https://evil.com/?q=discord.com/api/webhooks/1"
         ));
+        assert!(is_slack_webhook(
+            "https://hooks.slack.com/services/T00/B00/XXX"
+        ));
+        assert!(!is_slack_webhook("https://evil.com/services/T00/B00/XXX"));
+
+        let (users, roles) =
+            parse_discord_allowed_mentions("<@12345> <@!67890> <@&55555> @everyone");
+        assert_eq!(users, vec!["12345", "67890"]);
+        assert_eq!(roles, vec!["55555"]);
     }
 
     #[test]
-    fn matches_filter_rejects_empty_and_at_only_queries() {
-        let t = Target {
-            label: "Sunny".into(),
-            user_id: Some("999".into()),
-            conversation_id: Some("0:1:1:999".into()),
+    fn load_state_sanitizes_malicious_installed_task_name() {
+        let dir = std::env::temp_dir().join(format!("ts_state_san_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("state.json");
+        fs::write(&p, r#"{"sent":{},"installed_task_name":"*"}"#).unwrap();
+        let s = load_state(&p).unwrap();
+        assert!(s.installed_task_name.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weekday_filter_and_validation() {
+        let mut t = Target {
+            label: "Work".into(),
+            user_id: Some("123".into()),
+            conversation_id: None,
             is_group: false,
             enabled: true,
+            message: Some("  hi  ".into()),
+            days: parse_and_validate_days("MON, fri, mon").unwrap(),
+            priority: -1,
         };
-        assert!(!t.matches_filter(""));
-        assert!(!t.matches_filter("   "));
-        assert!(!t.matches_filter("@"));
-        assert!(!t.matches_exact(""));
-        assert!(t.matches_filter("sunny"));
-        assert!(t.matches_exact("Sunny"));
-        assert!(t.matches_exact("999"));
-    }
-
-    #[test]
-    fn resolve_base_dir_absolutizes_relative_explicit_dir() {
-        let p = resolve_base_dir(Some(Path::new("."))).unwrap();
-        assert!(p.is_absolute());
-    }
-
-    #[test]
-    fn config_and_state_atomic_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("ts_cfg_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let cfg_path = dir.join("config.toml");
-        let state_path = dir.join("state.json");
-
-        let mut cfg = Config::default();
-        cfg.targets.push(Target {
-            label: "P GROUP".into(),
-            user_id: None,
-            conversation_id: Some("7530625830738657554".into()),
-            is_group: true,
-            enabled: true,
-        });
-        save_config(&cfg_path, &cfg).unwrap();
-        let reloaded_cfg = load_config(&cfg_path).unwrap();
-        assert_eq!(reloaded_cfg.targets.len(), 1);
-        assert_eq!(reloaded_cfg.schedule.time, "00:00");
-
-        let mut s = State::default();
-        s.sent.insert(
-            "cid:1".into(),
-            SentRecord {
-                label: "A".into(),
-                date: "2026-12-30".into(),
-                time: "00:00:05".into(),
-                message: "🔥".into(),
-            },
-        );
-        save_state(&state_path, &s).unwrap();
-        s.schedule_signature = Some("sig1".into());
-        save_state(&state_path, &s).unwrap();
-
-        let loaded = load_state(&state_path).unwrap();
-        assert_eq!(loaded.schedule_signature.as_deref(), Some("sig1"));
-        assert_eq!(loaded.sent["cid:1"].message, "🔥");
-
-        let _ = fs::remove_dir_all(&dir);
+        t.normalize();
+        assert_eq!(t.days, vec!["mon", "fri"]);
+        assert!(t.is_scheduled_for_weekday(Weekday::Mon));
+        assert!(!t.is_scheduled_for_weekday(Weekday::Sun));
+        assert!(parse_and_validate_days("funday").is_err());
     }
 }

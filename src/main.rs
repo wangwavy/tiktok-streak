@@ -6,12 +6,12 @@ mod tiktok;
 
 use anyhow::{Context, Result, anyhow};
 use cdp::BrowserSession;
-use chrono::{Datelike, Local};
 use clap::{Parser, Subcommand};
 use config::{
-    Config, SentRecord, State, Target, is_discord_webhook, load_config, load_or_default_config,
-    load_state, local_now_parts, local_time_now, local_today, resolve_base_dir, save_config,
-    save_state,
+    Config, SentRecord, State, Target, is_discord_webhook, is_slack_webhook, load_config,
+    load_or_default_config, load_state, local_now_parts, local_snapshot, local_time_now,
+    parse_and_validate_days, parse_discord_allowed_mentions, redact_webhook_url, resolve_base_dir,
+    save_config, save_state,
 };
 use lock::{LockError, RunLock};
 use serde_json::json;
@@ -22,14 +22,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 
-const GLOBAL_RUN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LOG_BYTES: u64 = 512 * 1024;
+const DISCORD_MAX_CHARS: usize = 2000;
 
 #[derive(Parser)]
 #[command(
     name = "tiktok-streak",
     version,
-    about = "Fast, headless Rust TikTok streak saver with immutable IDs and auto-scheduling"
+    about = "Fast, headless Rust TikTok streak keeper with immutable IDs and auto-scheduling"
 )]
 struct Cli {
     /// Directory containing config.toml, state.json, and .profile
@@ -52,7 +52,12 @@ enum Commands {
     Status,
     /// List inbox conversations with their immutable conversation_id
     List,
-    /// Add a friend (@handle) or group (--group "Name") to config.toml automatically using immutable IDs
+    /// View, edit, initialize, or update config.toml settings
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Add a friend (@handle) or group (--group "Name") to config.toml using immutable IDs
     Add {
         /// Friend @handle (or group name when --group is passed)
         target: String,
@@ -62,6 +67,15 @@ enum Commands {
         /// Optional friendly display label override
         #[arg(long)]
         label: Option<String>,
+        /// Optional per-target custom message override
+        #[arg(long)]
+        message: Option<String>,
+        /// Optional weekday schedule (comma-separated, e.g. mon,tue,wed,thu,fri)
+        #[arg(long)]
+        days: Option<String>,
+        /// Optional send priority (lower numbers run first; default 0)
+        #[arg(long)]
+        priority: Option<i32>,
     },
     /// Remove a friend or group from config.toml by exact label/ID or unique substring
     Remove {
@@ -70,6 +84,32 @@ enum Commands {
         /// Allow removing multiple matching targets at once
         #[arg(long)]
         all: bool,
+    },
+    /// Enable one or more paused targets in config.toml
+    Enable {
+        /// Label, @handle, user_id, or conversation_id
+        query: String,
+        /// Enable all matching targets
+        #[arg(long)]
+        all: bool,
+    },
+    /// Pause one or more targets in config.toml without deleting their IDs
+    Disable {
+        /// Label, @handle, user_id, or conversation_id
+        query: String,
+        /// Disable all matching targets
+        #[arg(long)]
+        all: bool,
+    },
+    /// Set or clear a custom per-target message override
+    SetMessage {
+        /// Label, @handle, user_id, or conversation_id
+        query: String,
+        /// Custom message text (omit with --clear to revert to global default)
+        message: Option<String>,
+        /// Clear custom override and use global config message
+        #[arg(long, conflicts_with = "message")]
+        clear: bool,
     },
     /// Resolve a @handle to its immutable numeric user_id
     Resolve {
@@ -86,7 +126,7 @@ enum Commands {
         /// Show the browser window while running
         #[arg(long)]
         headed: bool,
-        /// Ignore today's already-sent state and resend
+        /// Ignore today's already-sent state (and weekday filters) and resend
         #[arg(long)]
         force: bool,
         /// Filter to targets matching label, user_id, or conversation_id
@@ -95,7 +135,7 @@ enum Commands {
         /// Override the message text for this run
         #[arg(long)]
         message: Option<String>,
-        /// Print extra diagnostic details
+        /// Print detailed per-phase timing breakdown and chat logs
         #[arg(short, long)]
         verbose: bool,
         /// Skip automatic scheduled task sync on this run
@@ -105,6 +145,24 @@ enum Commands {
         #[arg(long)]
         log_file: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print all active settings (webhook tokens redacted)
+    Show,
+    /// Set any config key (e.g. `schedule.time 00:00`, `message "🔥"`, `behavior.pacing_ms 40`)
+    Set { key: String, value: String },
+    /// Create a starter config.toml if missing
+    Init {
+        /// Overwrite existing config.toml
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open a copy of config.toml in your default editor and save only after validation passes
+    Edit,
+    /// Validate config.toml and print any errors
+    Validate,
 }
 
 #[derive(Subcommand)]
@@ -124,7 +182,6 @@ struct Logger {
 impl Logger {
     fn new(path: Option<&Path>) -> Self {
         let file = path.and_then(|p| {
-            // Rotate oversized log instead of truncating recent runs on every invocation
             if let Ok(meta) = std::fs::metadata(p)
                 && meta.len() > MAX_LOG_BYTES
             {
@@ -190,17 +247,23 @@ async fn real_main() -> Result<ExitCode> {
             cmd_login(&base_dir, &config_path, &state_path, &profile_dir).await
         }
 
+        Commands::Config { action } => cmd_config(action, &base_dir, &config_path, &state_path),
+
         Commands::Status => {
             let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let cfg = load_config(&config_path)?;
             let state = load_state(&state_path)?;
-            let today = local_today();
+            let snap = local_snapshot();
 
-            let mut browser =
-                BrowserSession::launch(&profile_dir, true, cfg.browser_path.as_deref(), false)
-                    .await?;
+            let mut browser = BrowserSession::launch(
+                &profile_dir,
+                true,
+                cfg.behavior.browser_path.as_deref(),
+                false,
+            )
+            .await?;
             let has_cookie = browser.has_tiktok_session().await.unwrap_or(false);
-            browser.close().await;
+            browser.close(false).await;
 
             let task_installed = schedule::task_exists(&cfg.schedule).unwrap_or(false);
 
@@ -215,7 +278,7 @@ async fn real_main() -> Result<ExitCode> {
             println!("Config   : {}", config_path.display());
             println!("Message  : {}", cfg.message);
             println!(
-                "Schedule : {} (time={}, boot_catchup={}, task={})",
+                "Schedule : {} (time={}, boot_catchup={} [{}s], task={})",
                 if cfg.schedule.enabled {
                     "enabled"
                 } else {
@@ -223,13 +286,14 @@ async fn real_main() -> Result<ExitCode> {
                 },
                 cfg.schedule.time,
                 cfg.schedule.run_on_boot,
+                cfg.schedule.boot_delay_secs,
                 if task_installed {
                     "installed"
                 } else {
                     "not installed"
                 }
             );
-            println!("Today    : {today}");
+            println!("Today    : {} ({})", snap.date, snap.weekday);
             println!("Targets  : {} configured", cfg.targets.len());
 
             for t in &cfg.targets {
@@ -237,7 +301,9 @@ async fn real_main() -> Result<ExitCode> {
                 let last = state.sent.get(&key);
                 let status = if !t.enabled {
                     "disabled"
-                } else if last.map(|r| r.date.as_str()) == Some(today.as_str()) {
+                } else if !t.is_scheduled_for_weekday(snap.weekday) {
+                    "off-day"
+                } else if last.map(|r| r.date.as_str()) == Some(snap.date.as_str()) {
                     "sent today"
                 } else {
                     "due"
@@ -246,7 +312,15 @@ async fn real_main() -> Result<ExitCode> {
                 let last_str = last
                     .map(|r| format!("{} {}", r.date, r.time))
                     .unwrap_or_else(|| "never".to_string());
-                println!("  - [{kind}] {}: {status} (last: {last_str})", t.label);
+                let msg_note = t
+                    .message
+                    .as_deref()
+                    .map(|m| format!(" [msg: \"{m}\"]"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{kind}] {}{msg_note}: {status} (last: {last_str})",
+                    t.label
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -254,11 +328,15 @@ async fn real_main() -> Result<ExitCode> {
         Commands::List => {
             let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let cfg = load_or_default_config(&config_path)?;
-            let mut browser =
-                BrowserSession::launch(&profile_dir, true, cfg.browser_path.as_deref(), true)
-                    .await?;
+            let mut browser = BrowserSession::launch(
+                &profile_dir,
+                true,
+                cfg.behavior.browser_path.as_deref(),
+                cfg.behavior.block_media,
+            )
+            .await?;
             let rows = tiktok::list_inbox_conversations(&mut browser).await;
-            browser.close().await;
+            browser.close(false).await;
             let rows = rows?;
 
             println!("Found {} conversation(s) in inbox:\n", rows.len());
@@ -286,17 +364,53 @@ async fn real_main() -> Result<ExitCode> {
             target,
             group,
             label,
+            message,
+            days,
+            priority,
         } => {
+            // Validate all CLI flags BEFORE spawning Chrome
             if target.trim().is_empty() {
                 return Err(anyhow!("Target cannot be empty"));
             }
+            if !group {
+                let _ = tiktok::validate_tiktok_handle(&target)?;
+            }
+            let cleaned_label = match label {
+                Some(l) => {
+                    let t = l.trim();
+                    if t.is_empty() {
+                        return Err(anyhow!("`--label` cannot be empty or whitespace"));
+                    }
+                    Some(t.to_string())
+                }
+                None => None,
+            };
+            let cleaned_message = match message {
+                Some(m) => {
+                    let t = m.trim();
+                    if t.is_empty() {
+                        return Err(anyhow!("`--message` cannot be empty or whitespace"));
+                    }
+                    Some(t.to_string())
+                }
+                None => None,
+            };
+            let days_vec = match days.as_deref() {
+                Some(d) => parse_and_validate_days(d)?,
+                None => Vec::new(),
+            };
+
             let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let mut cfg = load_or_default_config(&config_path)?;
             let mut state = load_state(&state_path)?;
 
-            let mut browser =
-                BrowserSession::launch(&profile_dir, true, cfg.browser_path.as_deref(), true)
-                    .await?;
+            let mut browser = BrowserSession::launch(
+                &profile_dir,
+                true,
+                cfg.behavior.browser_path.as_deref(),
+                cfg.behavior.block_media,
+            )
+            .await?;
 
             let resolve_result: Result<Target> = async {
                 if group {
@@ -329,11 +443,14 @@ async fn real_main() -> Result<ExitCode> {
                         ));
                     };
                     Ok(Target {
-                        label: label.unwrap_or_else(|| chosen.nick.clone()),
+                        label: cleaned_label.clone().unwrap_or_else(|| chosen.nick.clone()),
                         user_id: None,
                         conversation_id: Some(chosen.cid.clone()),
                         is_group: true,
                         enabled: true,
+                        message: cleaned_message.clone(),
+                        days: days_vec.clone(),
+                        priority: priority.unwrap_or(0),
                     })
                 } else {
                     let clean_handle = tiktok::validate_tiktok_handle(&target)?;
@@ -354,17 +471,22 @@ async fn real_main() -> Result<ExitCode> {
                         });
 
                     Ok(Target {
-                        label: label.unwrap_or_else(|| format!("{nick} (@{handle})")),
+                        label: cleaned_label
+                            .clone()
+                            .unwrap_or_else(|| format!("{nick} (@{handle})")),
                         user_id: Some(uid),
                         conversation_id: cid,
                         is_group: false,
                         enabled: true,
+                        message: cleaned_message.clone(),
+                        days: days_vec.clone(),
+                        priority: priority.unwrap_or(0),
                     })
                 }
             }
             .await;
 
-            browser.close().await;
+            browser.close(false).await;
             let new_target = resolve_result?;
 
             if let Some(existing) = cfg
@@ -374,22 +496,33 @@ async fn real_main() -> Result<ExitCode> {
             {
                 let old_key = existing.state_key();
                 existing.label = new_target.label.clone();
+                if new_target.user_id.is_some() {
+                    existing.user_id = new_target.user_id.clone();
+                }
                 if new_target.conversation_id.is_some() {
                     existing.conversation_id = new_target.conversation_id.clone();
+                }
+                if cleaned_message.is_some() {
+                    existing.message = cleaned_message;
+                }
+                if !days_vec.is_empty() {
+                    existing.days = days_vec;
+                }
+                if let Some(p) = priority {
+                    existing.priority = p;
                 }
                 existing.enabled = true;
                 let new_key = existing.state_key();
                 let updated_label = existing.label.clone();
 
-                // Migrate state_key if a uid-only target gained its conversation_id
+                // Save config first; only migrate state.json after config persisted cleanly.
+                save_config(&config_path, &cfg)?;
                 if old_key != new_key
                     && let Some(rec) = state.sent.remove(&old_key)
                 {
                     state.sent.insert(new_key, rec);
-                    let _ = save_state(&state_path, &state);
+                    save_state(&state_path, &state)?;
                 }
-
-                save_config(&config_path, &cfg)?;
                 println!("Updated existing target in config.toml: {updated_label}");
             } else {
                 println!(
@@ -406,8 +539,9 @@ async fn real_main() -> Result<ExitCode> {
         }
 
         Commands::Remove { query, all } => {
+            let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let mut cfg = load_config(&config_path)?;
-            let indices = select_remove_indices(&cfg.targets, &query, all)?;
+            let indices = select_matching_indices(&cfg.targets, &query, all, true)?;
             let mut removed = Vec::with_capacity(indices.len());
             for &idx in indices.iter().rev() {
                 removed.push(cfg.targets.remove(idx).label);
@@ -423,15 +557,78 @@ async fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Enable { query, all } => {
+            let _lock = RunLock::acquire_anyhow(&base_dir)?;
+            let mut cfg = load_config(&config_path)?;
+            let indices = select_matching_indices(&cfg.targets, &query, all, true)?;
+            let mut labels = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                cfg.targets[idx].enabled = true;
+                labels.push(cfg.targets[idx].label.clone());
+            }
+            save_config(&config_path, &cfg)?;
+            println!("Enabled: {}", labels.join(", "));
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Disable { query, all } => {
+            let _lock = RunLock::acquire_anyhow(&base_dir)?;
+            let mut cfg = load_config(&config_path)?;
+            let indices = select_matching_indices(&cfg.targets, &query, all, true)?;
+            let mut labels = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                cfg.targets[idx].enabled = false;
+                labels.push(cfg.targets[idx].label.clone());
+            }
+            save_config(&config_path, &cfg)?;
+            println!("Disabled: {}", labels.join(", "));
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::SetMessage {
+            query,
+            message,
+            clear,
+        } => {
+            let trimmed = message.as_deref().map(str::trim);
+            if !clear && trimmed.map(|s| s.is_empty()).unwrap_or(true) {
+                return Err(anyhow!(
+                    "Provide a non-empty message, or pass --clear to revert to global default"
+                ));
+            }
+            let _lock = RunLock::acquire_anyhow(&base_dir)?;
+            let mut cfg = load_config(&config_path)?;
+            let indices = select_matching_indices(&cfg.targets, &query, false, false)?;
+            let idx = indices[0];
+            cfg.targets[idx].message = if clear {
+                None
+            } else {
+                trimmed.map(str::to_string)
+            };
+            let label = cfg.targets[idx].label.clone();
+            let shown = cfg.targets[idx]
+                .message
+                .as_deref()
+                .map(|m| format!("\"{m}\""))
+                .unwrap_or_else(|| "(global default)".to_string());
+            save_config(&config_path, &cfg)?;
+            println!("Updated message for {label} -> {shown}");
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Resolve { handle } => {
             let clean = tiktok::validate_tiktok_handle(&handle)?;
             let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let cfg = load_or_default_config(&config_path)?;
-            let mut browser =
-                BrowserSession::launch(&profile_dir, true, cfg.browser_path.as_deref(), true)
-                    .await?;
+            let mut browser = BrowserSession::launch(
+                &profile_dir,
+                true,
+                cfg.behavior.browser_path.as_deref(),
+                cfg.behavior.block_media,
+            )
+            .await?;
             let res = tiktok::resolve_handle(&mut browser, &clean).await;
-            browser.close().await;
+            browser.close(false).await;
             let user = res?;
             println!(
                 "Handle   : @{}",
@@ -443,6 +640,7 @@ async fn real_main() -> Result<ExitCode> {
         }
 
         Commands::Schedule { action } => {
+            let _lock = RunLock::acquire_anyhow(&base_dir)?;
             let cfg = load_or_default_config(&config_path)?;
             let mut state = load_state(&state_path)?;
             let exe = std::env::current_exe().context("Failed to locate current executable")?;
@@ -450,21 +648,34 @@ async fn real_main() -> Result<ExitCode> {
                 ScheduleAction::Install => {
                     if !cfg.schedule.enabled {
                         return Err(anyhow!(
-                            "`schedule.enabled` is false in config.toml. Set `enabled = true` to install."
+                            "`schedule.enabled` is false in config.toml. Run `tiktok-streak config set schedule.enabled true` first."
                         ));
                     }
+                    // Install new task BEFORE removing any old renamed task (atomic cutover)
+                    schedule::install_task(
+                        &cfg.schedule,
+                        &exe,
+                        &base_dir,
+                        cfg.behavior.run_timeout_secs,
+                    )?;
                     if let Some(prev) = state.installed_task_name.as_deref()
                         && prev != cfg.schedule.task_name
                     {
                         let _ = schedule::remove_task_by_name(prev);
                     }
-                    schedule::install_task(&cfg.schedule, &exe, &base_dir)?;
-                    state.schedule_signature = Some(cfg.schedule.signature(&exe, &base_dir));
+                    state.schedule_signature = Some(cfg.schedule.signature(
+                        &exe,
+                        &base_dir,
+                        cfg.behavior.run_timeout_secs,
+                    ));
                     state.installed_task_name = Some(cfg.schedule.task_name.clone());
                     save_state(&state_path, &state)?;
                     println!(
-                        "Scheduled task '{}' installed (daily at {}, first-boot catch-up={}).",
-                        cfg.schedule.task_name, cfg.schedule.time, cfg.schedule.run_on_boot
+                        "Scheduled task '{}' installed (daily at {}, first-boot catch-up={} after {}s).",
+                        cfg.schedule.task_name,
+                        cfg.schedule.time,
+                        cfg.schedule.run_on_boot,
+                        cfg.schedule.boot_delay_secs
                     );
                 }
                 ScheduleAction::Status => match schedule::query_task_summary(&cfg.schedule)? {
@@ -475,11 +686,16 @@ async fn real_main() -> Result<ExitCode> {
                     ),
                 },
                 ScheduleAction::Remove => {
-                    let removed = schedule::remove_task(&cfg.schedule)?;
+                    let mut removed_any = schedule::remove_task(&cfg.schedule)?;
+                    if let Some(prev) = state.installed_task_name.as_deref()
+                        && prev != cfg.schedule.task_name
+                    {
+                        removed_any |= schedule::remove_task_by_name(prev)?;
+                    }
                     state.schedule_signature = None;
                     state.installed_task_name = None;
-                    let _ = save_state(&state_path, &state);
-                    if removed {
+                    save_state(&state_path, &state)?;
+                    if removed_any {
                         println!("Removed scheduled task '{}'.", cfg.schedule.task_name);
                     } else {
                         println!(
@@ -512,7 +728,6 @@ async fn real_main() -> Result<ExitCode> {
                 return Err(anyhow!("`--message` cannot be empty"));
             }
 
-            // Acquire exclusive OS lock BEFORE opening log file so concurrent runs never clobber logs.
             let _lock = match RunLock::acquire(&base_dir) {
                 Ok(l) => l,
                 Err(LockError::AlreadyHeld) => {
@@ -536,21 +751,23 @@ async fn real_main() -> Result<ExitCode> {
                 Err(err) => {
                     let msg = format!("{err:#}");
                     log.error(&msg);
-                    send_webhook(&cfg, &format!("⚠️ Streak Saver: {msg}"), &mut log).await;
+                    send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, &mut log).await;
                     return Ok(ExitCode::FAILURE);
                 }
             };
 
             if !no_schedule_sync {
-                sync_schedule_if_needed(&cfg, &mut state, &state_path, &base_dir, &mut log);
+                sync_schedule_if_needed(&cfg, &mut state, &state_path, &base_dir, &mut log, false);
             }
 
+            let effective_headed = headed || !cfg.behavior.headless;
+            let run_timeout = Duration::from_secs(cfg.behavior.run_timeout_secs);
             let run_future = execute_run(
                 &cfg,
                 &mut state,
                 &state_path,
                 &profile_dir,
-                headed,
+                effective_headed,
                 force,
                 only.as_deref(),
                 message.as_deref(),
@@ -559,19 +776,19 @@ async fn real_main() -> Result<ExitCode> {
             );
 
             tokio::select! {
-                res = timeout(GLOBAL_RUN_TIMEOUT, run_future) => {
+                res = timeout(run_timeout, run_future) => {
                     match res {
                         Ok(Ok(code)) => Ok(code),
                         Ok(Err(err)) => {
                             let msg = format!("Run failed: {err:#}");
                             log.error(&msg);
-                            send_webhook(&cfg, &format!("⚠️ Streak Saver: {msg}"), &mut log).await;
+                            send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, &mut log).await;
                             Ok(ExitCode::FAILURE)
                         }
                         Err(_) => {
-                            let msg = format!("Run aborted after global timeout ({}s)", GLOBAL_RUN_TIMEOUT.as_secs());
+                            let msg = format!("Run aborted after global timeout ({}s)", run_timeout.as_secs());
                             log.error(&msg);
-                            send_webhook(&cfg, &format!("⚠️ Streak Saver: {msg}"), &mut log).await;
+                            send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, &mut log).await;
                             Ok(ExitCode::FAILURE)
                         }
                     }
@@ -585,17 +802,246 @@ async fn real_main() -> Result<ExitCode> {
     }
 }
 
-fn select_remove_indices(
+/// Splits an editor command string (e.g. `code --wait` or `"C:\Program Files\...\code.exe" --wait`)
+/// into `(program, args)` without invoking a shell.
+fn parse_editor_command(raw: &str) -> Result<(String, Vec<String>)> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err(anyhow!("Unclosed quote in editor command: {raw:?}"));
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.is_empty() {
+        return Err(anyhow!("Empty editor command"));
+    }
+    let prog = parts.remove(0);
+    Ok((prog, parts))
+}
+
+fn resolve_editor_command() -> Result<(String, Vec<String>)> {
+    let env_val = std::env::var("VISUAL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(cmd) = env_val {
+        return parse_editor_command(&cmd);
+    }
+    if cfg!(target_os = "windows") {
+        Ok(("notepad.exe".to_string(), Vec::new()))
+    } else {
+        Ok(("vi".to_string(), Vec::new()))
+    }
+}
+
+fn cmd_config(
+    action: ConfigAction,
+    base_dir: &Path,
+    config_path: &Path,
+    state_path: &Path,
+) -> Result<ExitCode> {
+    match action {
+        ConfigAction::Init { force } => {
+            let _lock = RunLock::acquire_anyhow(base_dir)?;
+            if config_path.exists() && !force {
+                return Err(anyhow!(
+                    "{} already exists. Pass --force to overwrite.",
+                    config_path.display()
+                ));
+            }
+            let cfg = Config::default();
+            save_config(config_path, &cfg)?;
+            println!("Created starter config at {}", config_path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigAction::Validate => {
+            let cfg = load_config(config_path)?;
+            println!(
+                "Config valid ({}): {} target(s), schedule={} @ {}.",
+                config_path.display(),
+                cfg.targets.len(),
+                if cfg.schedule.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                cfg.schedule.time
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigAction::Show => {
+            let cfg = load_config(config_path)?;
+            println!("Config file : {}", config_path.display());
+            println!("message     : {:?}", cfg.message);
+            println!(
+                "randomize   : {} ({} pool entries)",
+                cfg.randomize,
+                cfg.random_messages.len()
+            );
+            println!("\n[schedule]");
+            println!("  enabled             = {}", cfg.schedule.enabled);
+            println!("  time                = {}", cfg.schedule.time);
+            println!("  run_on_boot         = {}", cfg.schedule.run_on_boot);
+            println!("  boot_delay_secs     = {}", cfg.schedule.boot_delay_secs);
+            println!("  retry_count         = {}", cfg.schedule.retry_count);
+            println!(
+                "  retry_interval_mins = {}",
+                cfg.schedule.retry_interval_mins
+            );
+            println!("  wake_to_run         = {}", cfg.schedule.wake_to_run);
+            println!("  task_name           = {}", cfg.schedule.task_name);
+            println!("\n[behavior]");
+            println!("  headless            = {}", cfg.behavior.headless);
+            println!("  block_media         = {}", cfg.behavior.block_media);
+            println!("  verify_delivery     = {}", cfg.behavior.verify_delivery);
+            println!("  settle_ms           = {}", cfg.behavior.settle_ms);
+            println!("  pacing_ms           = {}", cfg.behavior.pacing_ms);
+            println!("  max_retries         = {}", cfg.behavior.max_retries);
+            println!("  run_timeout_secs    = {}", cfg.behavior.run_timeout_secs);
+            println!(
+                "  browser_path        = {}",
+                cfg.behavior.browser_path.as_deref().unwrap_or("(auto)")
+            );
+            println!("\n[notifications]");
+            println!(
+                "  webhook_url         = {}",
+                redact_webhook_url(&cfg.notifications.webhook_url)
+            );
+            println!(
+                "  notify_on_success   = {}",
+                cfg.notifications.notify_on_success
+            );
+            println!(
+                "  notify_on_failure   = {}",
+                cfg.notifications.notify_on_failure
+            );
+            println!("  mention             = {:?}", cfg.notifications.mention);
+            println!("\nTargets ({}):", cfg.targets.len());
+            for t in &cfg.targets {
+                let kind = if t.is_group { "group" } else { "dm" };
+                let state_tag = if t.enabled { "on" } else { "off" };
+                let days = if t.days.is_empty() {
+                    "daily".to_string()
+                } else {
+                    t.days.join(",")
+                };
+                let msg = t.message.as_deref().unwrap_or("(default)");
+                println!(
+                    "  - [{kind}|{state_tag}|p={}] {} | msg={msg} | {days}",
+                    t.priority, t.label
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigAction::Set { key, value } => {
+            let _lock = RunLock::acquire_anyhow(base_dir)?;
+            let mut cfg = load_or_default_config(config_path)?;
+            let schedule_changed = cfg.set_key(&key, &value)?;
+            save_config(config_path, &cfg)?;
+            let display_val = if key.to_ascii_lowercase().contains("webhook_url") {
+                redact_webhook_url(&value)
+            } else {
+                value
+            };
+            println!("Updated {key} = {display_val}");
+            if schedule_changed {
+                let mut state = load_state(state_path)?;
+                let mut log = Logger::new(None);
+                sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigAction::Edit => {
+            struct TempFileGuard(Option<PathBuf>);
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.0.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+
+            // Edit a temporary copy so invalid syntax never leaves a broken config.toml on disk.
+            let tmp_edit = base_dir.join(format!("config.tmp.edit.{}", std::process::id()));
+            if config_path.exists() {
+                std::fs::copy(config_path, &tmp_edit).with_context(|| {
+                    format!("Failed copying {} for editing", config_path.display())
+                })?;
+            } else {
+                save_config(&tmp_edit, &Config::default())?;
+            }
+            let mut guard = TempFileGuard(Some(tmp_edit.clone()));
+
+            let (prog, args) = resolve_editor_command()?;
+            let status = std::process::Command::new(&prog)
+                .args(&args)
+                .arg(&tmp_edit)
+                .status()
+                .with_context(|| format!("Failed launching editor {prog:?}"))?;
+            if !status.success() {
+                return Err(anyhow!(
+                    "Editor exited with status {status}; config unchanged"
+                ));
+            }
+
+            let cfg = load_config(&tmp_edit)
+                .context("Edited config failed validation; original config.toml left untouched")?;
+
+            let _lock = RunLock::acquire_anyhow(base_dir)?;
+            std::fs::rename(&tmp_edit, config_path)
+                .with_context(|| format!("Failed replacing {}", config_path.display()))?;
+            guard.0 = None;
+            println!("Config validated & saved ({} targets).", cfg.targets.len());
+
+            let mut state = load_state(state_path)?;
+            let mut log = Logger::new(None);
+            sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn select_matching_indices(
     targets: &[Target],
     query: &str,
     allow_multiple: bool,
+    supports_all_flag: bool,
 ) -> Result<Vec<usize>> {
     let cleaned = query.trim().trim_start_matches('@');
     if cleaned.is_empty() {
         return Err(anyhow!(
-            "Refusing to remove with an empty query. Specify a friend/group label or ID."
+            "Refusing to match an empty query. Specify a friend/group label or ID."
         ));
     }
+
+    let hint = if supports_all_flag {
+        "Pass an immutable ID or `--all`."
+    } else {
+        "Pass a more specific label or immutable ID."
+    };
 
     let exact: Vec<usize> = targets
         .iter()
@@ -604,6 +1050,17 @@ fn select_remove_indices(
         .map(|(i, _)| i)
         .collect();
     if !exact.is_empty() {
+        if exact.len() > 1 && !allow_multiple {
+            let names = exact
+                .iter()
+                .map(|&i| format!("\"{}\" ({})", targets[i].label, targets[i].state_key()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(anyhow!(
+                "Query {query:?} matched {} identical targets ({names}). {hint}",
+                exact.len()
+            ));
+        }
         return Ok(exact);
     }
 
@@ -623,8 +1080,13 @@ fn select_remove_indices(
             .map(|&i| format!("\"{}\"", targets[i].label))
             .collect::<Vec<_>>()
             .join(", ");
+        let p_hint = if supports_all_flag {
+            "Pass a more specific name/ID or `--all`."
+        } else {
+            "Pass a more specific name or immutable ID."
+        };
         return Err(anyhow!(
-            "Query {query:?} matched {} targets ({names}). Pass a more specific name/ID or `--all`.",
+            "Query {query:?} matched {} targets ({names}). {p_hint}",
             partial.len()
         ));
     }
@@ -654,8 +1116,13 @@ async fn cmd_login(
         "Sign in manually (complete any 2FA / verification). Window closes automatically once logged in."
     );
 
-    let mut browser =
-        BrowserSession::launch(profile_dir, false, cfg.browser_path.as_deref(), false).await?;
+    let mut browser = BrowserSession::launch(
+        profile_dir,
+        false,
+        cfg.behavior.browser_path.as_deref(),
+        false,
+    )
+    .await?;
 
     let login_res: Result<(bool, Option<String>)> = async {
         browser.navigate("https://www.tiktok.com/login").await?;
@@ -690,7 +1157,7 @@ async fn cmd_login(
     }
     .await;
 
-    browser.close().await;
+    browser.close(true).await;
     let (logged_in, handle) = login_res?;
 
     if logged_in {
@@ -702,9 +1169,17 @@ async fn cmd_login(
         } else {
             println!("Login detected! Session saved to {}", profile_dir.display());
         }
-        let mut state = load_state(state_path).unwrap_or_default();
-        let mut log = Logger::new(None);
-        sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log);
+        match load_state(state_path) {
+            Ok(mut state) => {
+                let mut log = Logger::new(None);
+                sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[SCHEDULE] Skipped schedule sync because state.json could not be read: {err:#}"
+                );
+            }
+        }
         Ok(ExitCode::SUCCESS)
     } else {
         eprintln!("Login did not complete.");
@@ -718,22 +1193,35 @@ fn sync_schedule_if_needed(
     state_path: &Path,
     base_dir: &Path,
     log: &mut Logger,
+    force_remove_when_disabled: bool,
 ) {
-    // If scheduling was disabled in config.toml, clean up any previously auto-installed task.
     if !cfg.schedule.enabled {
-        if let Some(prev_name) = state.installed_task_name.clone() {
-            match schedule::remove_task_by_name(&prev_name) {
-                Ok(true) => log.info(&format!(
-                    "[SCHEDULE] Removed disabled Windows task '{prev_name}'."
-                )),
-                Ok(false) => {}
-                Err(err) => log.error(&format!(
-                    "[SCHEDULE] Failed removing disabled task '{prev_name}': {err:#}"
-                )),
+        let target_to_remove = state.installed_task_name.clone().or_else(|| {
+            if force_remove_when_disabled {
+                Some(cfg.schedule.task_name.clone())
+            } else {
+                None
             }
-            state.schedule_signature = None;
-            state.installed_task_name = None;
-            let _ = save_state(state_path, state);
+        });
+        if let Some(prev_name) = target_to_remove {
+            match schedule::remove_task_by_name(&prev_name) {
+                Ok(removed) => {
+                    if removed {
+                        log.info(&format!(
+                            "[SCHEDULE] Removed disabled Windows task '{prev_name}'."
+                        ));
+                    }
+                    state.schedule_signature = None;
+                    state.installed_task_name = None;
+                    let _ = save_state(state_path, state);
+                }
+                Err(err) => {
+                    // Keep installed_task_name intact so future runs retry removal
+                    log.error(&format!(
+                        "[SCHEDULE] Failed removing disabled task '{prev_name}': {err:#}"
+                    ));
+                }
+            }
         }
         return;
     }
@@ -741,28 +1229,31 @@ fn sync_schedule_if_needed(
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let expected_sig = cfg.schedule.signature(&exe, base_dir);
+    let expected_sig = cfg
+        .schedule
+        .signature(&exe, base_dir, cfg.behavior.run_timeout_secs);
 
-    // Fast path: if signature already matches state.json, skip spawning schtasks.exe completely!
     if state.schedule_signature.as_deref() == Some(expected_sig.as_str()) {
         return;
     }
 
-    // Remove renamed previous task if task_name changed
-    if let Some(prev_name) = state.installed_task_name.as_deref()
-        && prev_name != cfg.schedule.task_name
-    {
-        let _ = schedule::remove_task_by_name(prev_name);
-    }
-
-    match schedule::install_task(&cfg.schedule, &exe, base_dir) {
+    // Install new task BEFORE removing any renamed previous task so failure never strands the user unscheduled.
+    match schedule::install_task(&cfg.schedule, &exe, base_dir, cfg.behavior.run_timeout_secs) {
         Ok(()) => {
+            if let Some(prev_name) = state.installed_task_name.as_deref()
+                && prev_name != cfg.schedule.task_name
+            {
+                let _ = schedule::remove_task_by_name(prev_name);
+            }
             state.schedule_signature = Some(expected_sig);
             state.installed_task_name = Some(cfg.schedule.task_name.clone());
             let _ = save_state(state_path, state);
             log.info(&format!(
-                "[SCHEDULE] Auto-configured Windows task '{}' (daily {}, boot_catchup={}).",
-                cfg.schedule.task_name, cfg.schedule.time, cfg.schedule.run_on_boot
+                "[SCHEDULE] Auto-configured Windows task '{}' (daily {}, boot_catchup={} [{}s]).",
+                cfg.schedule.task_name,
+                cfg.schedule.time,
+                cfg.schedule.run_on_boot,
+                cfg.schedule.boot_delay_secs
             ));
         }
         Err(err) => {
@@ -787,12 +1278,16 @@ async fn execute_run(
     verbose: bool,
     log: &mut Logger,
 ) -> Result<ExitCode> {
-    let started = Instant::now();
-    let run_date = local_today();
-    let day_seed = Local::now().ordinal() as usize;
+    let t_total = Instant::now();
+    // Single clock snapshot avoids midnight date/weekday/ordinal skew.
+    let snap = local_snapshot();
+    let run_date = snap.date;
+    let weekday = snap.weekday;
+    let day_seed = snap.ordinal;
 
     let mut due = Vec::new();
-    let mut skipped = 0usize;
+    let mut skipped_sent = 0usize;
+    let mut skipped_offday = 0usize;
 
     for t in &cfg.targets {
         if !t.enabled {
@@ -803,9 +1298,16 @@ async fn execute_run(
         {
             continue;
         }
+        if !force && !t.is_scheduled_for_weekday(weekday) {
+            skipped_offday += 1;
+            if verbose {
+                log.info(&format!("[SKIP] {} (not scheduled on {weekday})", t.label));
+            }
+            continue;
+        }
         let key = t.state_key();
         if !force && state.sent.get(&key).map(|r| r.date.as_str()) == Some(run_date.as_str()) {
-            skipped += 1;
+            skipped_sent += 1;
             log.info(&format!(
                 "[SKIP] {} (already sent today at {})",
                 t.label, state.sent[&key].time
@@ -815,10 +1317,13 @@ async fn execute_run(
         }
     }
 
+    let skipped = skipped_sent + skipped_offday;
+    due.sort_by_key(|t| t.priority);
+
     if due.is_empty() {
         if skipped > 0 {
             log.info(&format!(
-                "All {skipped} target(s) already messaged today ({run_date}). Use --force to resend."
+                "No targets due today ({run_date}: {skipped_sent} already sent, {skipped_offday} off-day). Use --force to override."
             ));
             return Ok(ExitCode::SUCCESS);
         }
@@ -826,187 +1331,255 @@ async fn execute_run(
         return Ok(ExitCode::FAILURE);
     }
 
-    let mut browser =
-        BrowserSession::launch(profile_dir, !headed, cfg.browser_path.as_deref(), !headed).await?;
+    let t_chrome = Instant::now();
+    let mut browser = BrowserSession::launch(
+        profile_dir,
+        !headed,
+        cfg.behavior.browser_path.as_deref(),
+        !headed && cfg.behavior.block_media,
+    )
+    .await?;
+    let chrome_ms = t_chrome.elapsed().as_millis();
 
-    let session_res: Result<(usize, Vec<(String, String)>)> = async {
+    struct SessionOutcome {
+        sent_ok: usize,
+        failures: Vec<(String, String)>,
+        inbox_ms: u128,
+        dispatch_ms: u64,
+        settle_ms: u64,
+        verify_ms: u64,
+    }
+
+    let session_res: Result<SessionOutcome> = async {
         if !browser.has_tiktok_session().await.unwrap_or(false) {
             return Err(anyhow!(
                 "No TikTok session cookie found. Run `tiktok-streak login` first."
             ));
         }
 
+        let t_inbox = Instant::now();
         tiktok::open_messages_inbox(&mut browser, verbose).await?;
+        let inbox_ms = t_inbox.elapsed().as_millis();
 
-        // ── Phase 1: Pipelined dispatch across all due targets ──────────────────
-        struct Dispatched {
-            target: Target,
-            message: String,
-            baseline: tiktok::ChatBaseline,
-        }
-        let mut dispatched: Vec<Dispatched> = Vec::with_capacity(due.len());
+        let mut sent_ok = 0usize;
         let mut failures: Vec<(String, String)> = Vec::new();
+        let mut fallback_indices: Vec<(usize, String)> = Vec::new();
+
+        let mut specs: Vec<tiktok::BatchTargetSpec> = Vec::with_capacity(due.len());
+        let mut messages: Vec<String> = Vec::with_capacity(due.len());
+        for (idx, t) in due.iter().enumerate() {
+            let msg = pick_message(cfg, t, message_override, idx, day_seed);
+            if let Some(cid) = t.conversation_id.as_deref().filter(|s| !s.is_empty()) {
+                specs.push(tiktok::BatchTargetSpec {
+                    idx,
+                    cid: cid.to_string(),
+                    message: msg.clone(),
+                });
+            } else {
+                fallback_indices.push((idx, msg.clone()));
+            }
+            messages.push(msg);
+        }
+
+        let mut dispatch_total_ms = 0u64;
+        let mut settle_total_ms = 0u64;
+        let mut verify_total_ms = 0u64;
         let mut auth_aborted = false;
 
-        for (idx, target) in due.iter().enumerate() {
-            let msg_text = pick_message(cfg, message_override, idx, day_seed);
-            log.info(&format!(
-                "[{}/{}] Dispatching \"{msg_text}\" -> {} ...",
-                idx + 1,
-                due.len(),
-                target.label
-            ));
+        if !specs.is_empty() {
+            let batch = tiktok::run_sidebar_batch(
+                &mut browser,
+                &specs,
+                cfg.behavior.pacing_ms,
+                cfg.behavior.settle_ms,
+                cfg.behavior.verify_delivery,
+                cfg.behavior.max_retries,
+                cfg.behavior.run_timeout_secs,
+            )
+            .await?;
 
-            let mut outcome: Option<tiktok::DispatchOutcome> = None;
-            let mut prior_baseline: Option<tiktok::ChatBaseline> = None;
-            for attempt in 1..=2 {
-                if attempt > 1 {
-                    log.info("  -> Retrying dispatch (attempt 2/2)...");
-                    sleep(Duration::from_millis(700)).await;
+            dispatch_total_ms = batch.dispatch_total_ms;
+            settle_total_ms = batch.settle_ms;
+            verify_total_ms = batch.verify_total_ms;
+
+            let mut seen_spec_indices = std::collections::HashSet::with_capacity(specs.len());
+            for item in batch.results {
+                let Some(target) = due.get(item.idx) else {
+                    return Err(anyhow!(
+                        "Batch result returned out-of-bounds target index {}",
+                        item.idx
+                    ));
+                };
+                seen_spec_indices.insert(item.idx);
+                let Some(msg) = messages.get(item.idx) else {
+                    return Err(anyhow!(
+                        "Batch result returned out-of-bounds message index {}",
+                        item.idx
+                    ));
+                };
+                match item.status.as_str() {
+                    "ok" => {
+                        sent_ok += 1;
+                        if verbose {
+                            log.info(&format!(
+                                "  [OK] {} ({}) [dispatch={}ms, verify={}ms]",
+                                target.label, item.header, item.dispatch_ms, item.verify_ms
+                            ));
+                        } else {
+                            log.info(&format!("  [OK] Sent \"{msg}\" -> {}", target.label));
+                        }
+                        let (d, tm) = local_now_parts();
+                        state.sent.insert(
+                            target.state_key(),
+                            SentRecord {
+                                label: target.label.clone(),
+                                date: d,
+                                time: tm,
+                                message: msg.clone(),
+                            },
+                        );
+                    }
+                    "not_in_sidebar" => {
+                        if target.user_id.is_some() {
+                            fallback_indices.push((item.idx, msg.clone()));
+                        } else {
+                            let err = "Group conversation not found in inbox sidebar".to_string();
+                            log.error(&format!("  [FAIL] {}: {err}", target.label));
+                            failures.push((target.label.clone(), err));
+                        }
+                    }
+                    "auth_required" => {
+                        auth_aborted = true;
+                        log.error(&format!("  [FAIL] {}: {}", target.label, item.error));
+                        failures.push((target.label.clone(), item.error));
+                    }
+                    _ => {
+                        let err = if item.error.is_empty() {
+                            "Send failed".to_string()
+                        } else {
+                            item.error
+                        };
+                        log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        failures.push((target.label.clone(), err));
+                    }
                 }
-                match tiktok::dispatch_message(
+            }
+
+            for spec in &specs {
+                if !seen_spec_indices.contains(&spec.idx) {
+                    let target = &due[spec.idx];
+                    let err = "Batch omitted result for target".to_string();
+                    log.error(&format!("  [FAIL] {}: {err}", target.label));
+                    failures.push((target.label.clone(), err));
+                }
+            }
+
+            if sent_ok > 0 {
+                save_state(state_path, state)?;
+            }
+        }
+
+        // Account for any queued fallback targets if sidebar batch aborted on auth/CAPTCHA
+        if auth_aborted {
+            for (idx, _) in &fallback_indices {
+                let target = &due[*idx];
+                let err = "Skipped due to earlier auth/CAPTCHA abort".to_string();
+                log.error(&format!("  [FAIL] {}: {err}", target.label));
+                failures.push((target.label.clone(), err));
+            }
+        } else {
+            for (pos, (idx, msg)) in fallback_indices.iter().enumerate() {
+                let target = &due[*idx];
+                match tiktok::send_dm_via_uid_fallback(
                     &mut browser,
                     target,
-                    &msg_text,
-                    prior_baseline.as_ref(),
+                    msg,
+                    cfg.behavior.settle_ms,
+                    cfg.behavior.verify_delivery,
+                    cfg.behavior.max_retries,
                     verbose,
                 )
                 .await
                 {
-                    Ok(out) => {
-                        if let Some(ref b) = out.baseline {
-                            prior_baseline = Some(b.clone());
-                        }
-                        let stop = out.submitted || out.auth_required || out.terminal;
-                        outcome = Some(out);
-                        if stop {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        outcome = Some(tiktok::DispatchOutcome {
-                            submitted: false,
-                            baseline: prior_baseline.clone(),
-                            error: Some(format!("{err:#}")),
-                            auth_required: false,
-                            terminal: false,
-                        });
-                    }
-                }
-            }
-
-            let out = outcome.unwrap();
-            if out.submitted {
-                let baseline = out.baseline.unwrap_or(tiktok::ChatBaseline {
-                    item_count: 0,
-                    last_item_sig: String::new(),
-                });
-                dispatched.push(Dispatched {
-                    target: target.clone(),
-                    message: msg_text,
-                    baseline,
-                });
-                if idx + 1 < due.len() {
-                    sleep(Duration::from_millis(250)).await;
-                }
-            } else {
-                let err_msg = out.error.unwrap_or_else(|| "Dispatch failed".to_string());
-                log.error(&format!("  [FAIL] {}: {err_msg}", target.label));
-                failures.push((target.label.clone(), err_msg));
-                if out.auth_required {
-                    auth_aborted = true;
-                    // Account for every unverified dispatched target and every remaining skipped target.
-                    for d in &dispatched {
-                        failures.push((
-                            d.target.label.clone(),
-                            "Dispatched before auth/CAPTCHA abort (unverified)".into(),
-                        ));
-                    }
-                    for remaining in &due[idx + 1..] {
-                        failures.push((
-                            remaining.label.clone(),
-                            "Skipped due to earlier auth/CAPTCHA abort".into(),
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
-
-        // ── Phase 2: Single shared settle + full baseline-verified delivery sweep ──
-        let mut sent_ok = 0usize;
-        if !dispatched.is_empty() && !auth_aborted {
-            sleep(Duration::from_millis(1800)).await;
-
-            // Verify the last dispatched chat in-place first (0ms switch), then sweep 0..last.
-            let last_idx = dispatched.len() - 1;
-            let mut verify_order: Vec<usize> = Vec::with_capacity(dispatched.len());
-            verify_order.push(last_idx);
-            verify_order.extend(0..last_idx);
-
-            for (step, &i) in verify_order.iter().enumerate() {
-                let item = &dispatched[i];
-                if step > 0
-                    && let Err(err) =
-                        tiktok::open_target_chat(&mut browser, &item.target, false).await
-                {
-                    let err_msg = format!("Verification could not reopen chat: {err:#}");
-                    log.error(&format!("  [FAIL] {}: {err_msg}", item.target.label));
-                    failures.push((item.target.label.clone(), err_msg));
-                    continue;
-                }
-
-                match tiktok::verify_open_chat_delivery(&mut browser, &item.message, &item.baseline)
-                    .await
-                {
-                    Ok(v) if v.verified => {
+                    Ok((d_out, Some(v_out))) if d_out.submitted && v_out.verified => {
                         sent_ok += 1;
                         log.info(&format!(
-                            "  [OK] Verified \"{}\": {}",
-                            item.message, item.target.label
+                            "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
+                            target.label
                         ));
-                        let (verified_date, verified_time) = local_now_parts();
+                        let (d, tm) = local_now_parts();
                         state.sent.insert(
-                            item.target.state_key(),
+                            target.state_key(),
                             SentRecord {
-                                label: item.target.label.clone(),
-                                date: verified_date,
-                                time: verified_time,
-                                message: item.message.clone(),
+                                label: target.label.clone(),
+                                date: d,
+                                time: tm,
+                                message: msg.clone(),
                             },
                         );
                         save_state(state_path, state)?;
                     }
-                    Ok(v) => {
-                        let err_msg = v
-                            .error
-                            .unwrap_or_else(|| "Delivery verification failed".to_string());
-                        log.error(&format!("  [FAIL] {}: {err_msg}", item.target.label));
-                        failures.push((item.target.label.clone(), err_msg));
+                    Ok((d_out, v_opt)) => {
+                        let err = v_opt
+                            .and_then(|v| v.error)
+                            .or(d_out.error)
+                            .unwrap_or_else(|| "Fallback send failed".into());
+                        log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        failures.push((target.label.clone(), err));
+                        if d_out.auth_required {
+                            for (rem_idx, _) in &fallback_indices[pos + 1..] {
+                                let rem = &due[*rem_idx];
+                                let r_err = "Skipped due to earlier auth/CAPTCHA abort".to_string();
+                                log.error(&format!("  [FAIL] {}: {r_err}", rem.label));
+                                failures.push((rem.label.clone(), r_err));
+                            }
+                            break;
+                        }
                     }
                     Err(err) => {
-                        let err_msg = format!("Verification error: {err:#}");
-                        log.error(&format!("  [FAIL] {}: {err_msg}", item.target.label));
-                        failures.push((item.target.label.clone(), err_msg));
+                        let msg_err = format!("{err:#}");
+                        log.error(&format!("  [FAIL] {}: {msg_err}", target.label));
+                        failures.push((target.label.clone(), msg_err));
                     }
                 }
             }
         }
 
-        Ok((sent_ok, failures))
+        Ok(SessionOutcome {
+            sent_ok,
+            failures,
+            inbox_ms,
+            dispatch_ms: dispatch_total_ms,
+            settle_ms: settle_total_ms,
+            verify_ms: verify_total_ms,
+        })
     }
     .await;
 
-    browser.close().await;
+    let t_close = Instant::now();
+    browser.close(false).await;
+    let close_ms = t_close.elapsed().as_millis();
 
-    let (sent_ok, failures) = session_res?;
-    let elapsed = started.elapsed().as_secs_f32();
+    let SessionOutcome {
+        sent_ok,
+        failures,
+        inbox_ms,
+        dispatch_ms,
+        settle_ms,
+        verify_ms,
+    } = session_res?;
+    let elapsed = t_total.elapsed().as_secs_f32();
     let mut summary = format!(
-        "tiktok-streak ({run_date}): {sent_ok}/{} sent in {elapsed:.1}s",
+        "TikTokStreak ({run_date}): {sent_ok}/{} sent in {elapsed:.2}s",
         due.len()
     );
     if skipped > 0 {
         summary.push_str(&format!(", {skipped} skipped"));
+    }
+    if verbose {
+        summary.push_str(&format!(
+            "\nPhases: chrome={chrome_ms}ms, inbox={inbox_ms}ms, dispatch={dispatch_ms}ms, settle_wait={settle_ms}ms, verify={verify_ms}ms, close={close_ms}ms"
+        ));
     }
     if !failures.is_empty() {
         let detail = failures
@@ -1020,18 +1593,27 @@ async fn execute_run(
     log.info(&format!("\n=== SUMMARY ===\n{summary}"));
 
     if !failures.is_empty() {
-        send_webhook(cfg, &format!("⚠️ {summary}"), log).await;
+        send_webhook(cfg, &format!("⚠️ {summary}"), true, log).await;
         Ok(ExitCode::FAILURE)
     } else {
-        if cfg.notify_on_success {
-            send_webhook(cfg, &format!("🔥 {summary}"), log).await;
+        if cfg.notifications.notify_on_success {
+            send_webhook(cfg, &format!("🔥 {summary}"), false, log).await;
         }
         Ok(ExitCode::SUCCESS)
     }
 }
 
-fn pick_message(cfg: &Config, override_msg: Option<&str>, idx: usize, day_seed: usize) -> String {
+fn pick_message(
+    cfg: &Config,
+    target: &Target,
+    override_msg: Option<&str>,
+    idx: usize,
+    day_seed: usize,
+) -> String {
     if let Some(m) = override_msg {
+        return m.to_string();
+    }
+    if let Some(m) = target.message.as_deref().filter(|s| !s.is_empty()) {
         return m.to_string();
     }
     if cfg.randomize && !cfg.random_messages.is_empty() {
@@ -1040,8 +1622,43 @@ fn pick_message(cfg: &Config, override_msg: Option<&str>, idx: usize, day_seed: 
     cfg.message.clone()
 }
 
-async fn send_webhook(cfg: &Config, text: &str, log: &mut Logger) {
-    let url = cfg.webhook_url.trim();
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn build_discord_payload(mention: &str, text: &str, is_failure: bool) -> serde_json::Value {
+    let (allowed_users, allowed_roles) = if is_failure {
+        parse_discord_allowed_mentions(mention)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let full = if is_failure && !mention.is_empty() {
+        format!("{mention} {text}")
+    } else {
+        text.to_string()
+    };
+    json!({
+        "content": truncate_chars(&full, DISCORD_MAX_CHARS),
+        "allowed_mentions": {
+            "parse": [],
+            "users": allowed_users,
+            "roles": allowed_roles
+        }
+    })
+}
+
+async fn send_webhook(cfg: &Config, text: &str, is_failure: bool, log: &mut Logger) {
+    if is_failure && !cfg.notifications.notify_on_failure {
+        return;
+    }
+    let url = cfg.notifications.webhook_url.trim();
     if url.is_empty() {
         return;
     }
@@ -1054,11 +1671,15 @@ async fn send_webhook(cfg: &Config, text: &str, log: &mut Logger) {
         return;
     };
     let res = if is_discord_webhook(url) {
-        client
-            .post(url)
-            .json(&json!({ "content": text }))
-            .send()
-            .await
+        let payload = build_discord_payload(&cfg.notifications.mention, text, is_failure);
+        client.post(url).json(&payload).send().await
+    } else if is_slack_webhook(url) {
+        let body = if is_failure && !cfg.notifications.mention.is_empty() {
+            format!("{} {text}", cfg.notifications.mention)
+        } else {
+            text.to_string()
+        };
+        client.post(url).json(&json!({ "text": body })).send().await
     } else {
         client.post(url).body(text.to_string()).send().await
     };
@@ -1088,6 +1709,9 @@ mod tests {
                 conversation_id: Some("0:1:1:111".into()),
                 is_group: false,
                 enabled: true,
+                message: Some("per-friend".into()),
+                days: vec![],
+                priority: 0,
             },
             Target {
                 label: "P GROUP".into(),
@@ -1095,6 +1719,9 @@ mod tests {
                 conversation_id: Some("222".into()),
                 is_group: true,
                 enabled: true,
+                message: None,
+                days: vec![],
+                priority: 0,
             },
             Target {
                 label: "Study GROUP".into(),
@@ -1102,42 +1729,104 @@ mod tests {
                 conversation_id: Some("333".into()),
                 is_group: true,
                 enabled: true,
+                message: None,
+                days: vec![],
+                priority: 0,
+            },
+            Target {
+                label: "Duplicate".into(),
+                user_id: Some("444".into()),
+                conversation_id: None,
+                is_group: false,
+                enabled: true,
+                message: None,
+                days: vec![],
+                priority: 0,
+            },
+            Target {
+                label: "Duplicate".into(),
+                user_id: Some("555".into()),
+                conversation_id: None,
+                is_group: false,
+                enabled: true,
+                message: None,
+                days: vec![],
+                priority: 0,
             },
         ]
     }
 
     #[test]
-    fn remove_rejects_empty_and_ambiguous_queries_unless_all() {
+    fn match_rejects_empty_ambiguous_and_duplicate_exact_labels_unless_all() {
         let targets = sample_targets();
-        assert!(select_remove_indices(&targets, "", false).is_err());
-        assert!(select_remove_indices(&targets, "   ", false).is_err());
-        assert!(select_remove_indices(&targets, "@", false).is_err());
-        assert!(select_remove_indices(&targets, "GROUP", false).is_err());
+        assert!(select_matching_indices(&targets, "", false, true).is_err());
+        assert!(select_matching_indices(&targets, "   ", false, true).is_err());
+        assert!(select_matching_indices(&targets, "@", false, true).is_err());
+        assert!(select_matching_indices(&targets, "GROUP", false, true).is_err());
+        assert!(select_matching_indices(&targets, "Duplicate", false, true).is_err());
+        let no_all_err = select_matching_indices(&targets, "GROUP", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!no_all_err.contains("--all"));
         assert_eq!(
-            select_remove_indices(&targets, "GROUP", true).unwrap(),
+            select_matching_indices(&targets, "Duplicate", true, true).unwrap(),
+            vec![3, 4]
+        );
+        assert_eq!(
+            select_matching_indices(&targets, "GROUP", true, true).unwrap(),
             vec![1, 2]
         );
         assert_eq!(
-            select_remove_indices(&targets, "P GROUP", false).unwrap(),
+            select_matching_indices(&targets, "P GROUP", false, true).unwrap(),
             vec![1]
         );
         assert_eq!(
-            select_remove_indices(&targets, "111", false).unwrap(),
+            select_matching_indices(&targets, "111", false, true).unwrap(),
             vec![0]
         );
     }
 
     #[test]
-    fn pick_message_varies_across_days_and_honors_override() {
-        let cfg = Config {
-            message: "🔥".into(),
-            randomize: true,
-            random_messages: vec!["a".into(), "b".into(), "c".into()],
-            ..Default::default()
-        };
-        assert_eq!(pick_message(&cfg, Some("custom"), 0, 10), "custom");
-        assert_eq!(pick_message(&cfg, None, 0, 0), "a");
-        assert_eq!(pick_message(&cfg, None, 0, 1), "b");
-        assert_eq!(pick_message(&cfg, None, 1, 1), "c");
+    fn parse_editor_command_supports_flags_and_quoted_paths() {
+        let (p, a) = parse_editor_command("code --wait").unwrap();
+        assert_eq!(p, "code");
+        assert_eq!(a, vec!["--wait"]);
+
+        let (p2, a2) =
+            parse_editor_command(r#""C:\Program Files\VS Code\Code.exe" --wait --new-window"#)
+                .unwrap();
+        assert_eq!(p2, r"C:\Program Files\VS Code\Code.exe");
+        assert_eq!(a2, vec!["--wait", "--new-window"]);
+
+        assert!(parse_editor_command("").is_err());
+        assert!(parse_editor_command("\"unclosed").is_err());
+    }
+
+    #[test]
+    fn discord_payload_restricts_allowed_mentions_and_truncates_utf8_safely() {
+        let long = "🔥".repeat(2500);
+        let payload = build_discord_payload("<@12345> @everyone", &long, true);
+        let content = payload["content"].as_str().unwrap();
+        assert!(content.chars().count() <= DISCORD_MAX_CHARS);
+        assert!(content.ends_with("..."));
+        assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(payload["allowed_mentions"]["users"], json!(["12345"]));
+
+        let success_payload = build_discord_payload("<@12345>", "ok @everyone", false);
+        assert_eq!(success_payload["allowed_mentions"]["users"], json!([]));
+    }
+
+    #[test]
+    fn pick_message_respects_cli_then_target_then_random_then_global() {
+        let targets = sample_targets();
+        let mut cfg = Config::default();
+        cfg.message = "🔥".into();
+        cfg.randomize = true;
+        cfg.random_messages = vec!["a".into(), "b".into(), "c".into()];
+        assert_eq!(pick_message(&cfg, &targets[0], Some("cli"), 0, 10), "cli");
+        assert_eq!(pick_message(&cfg, &targets[0], None, 0, 10), "per-friend");
+        assert_eq!(pick_message(&cfg, &targets[1], None, 0, 0), "a");
+        assert_eq!(pick_message(&cfg, &targets[1], None, 0, 1), "b");
+        assert_eq!(pick_message(&cfg, &targets[1], None, 1, 1), "c");
     }
 }

@@ -187,8 +187,12 @@ impl CdpConn {
         timeout(wait, async {
             while let Some(frame) = self.ws.next().await {
                 let msg = frame.with_context(|| format!("CDP read failed during {method}"))?;
-                let Message::Text(txt) = msg else {
-                    continue;
+                let txt = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => {
+                        return Err(anyhow!("CDP WebSocket closed while waiting for {method}"));
+                    }
+                    _ => continue,
                 };
                 // Cheaply filter out unsolicited CDP events before full Value parse.
                 let Ok(header) = serde_json::from_str::<CdpIdHeader>(&txt) else {
@@ -445,17 +449,25 @@ impl BrowserSession {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    pub async fn close(mut self) {
+    /// Closes Chrome gracefully. Pass `wait_for_flush = true` after `login` so newly written
+    /// cookies flush cleanly; regular runs still wait up to 700ms (returning immediately on exit)
+    /// so rotated session cookies flush without forced kills.
+    pub async fn close(mut self, wait_for_flush: bool) {
+        let (cdp_ms, wait_ms) = if wait_for_flush {
+            (1500, 1800)
+        } else {
+            (300, 700)
+        };
         let _ = timeout(
-            Duration::from_secs(2),
+            Duration::from_millis(cdp_ms),
             self.conn.call("Browser.close", json!({})),
         )
         .await;
-        self.conn.close().await;
-        let waited = timeout(Duration::from_secs(3), self.child.wait()).await;
+        let _ = timeout(Duration::from_millis(80), self.conn.close()).await;
+        let waited = timeout(Duration::from_millis(wait_ms), self.child.wait()).await;
         if waited.is_err() {
             let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
         }
         self.exited = true;
     }
@@ -498,6 +510,7 @@ async fn fetch_local_json_list(port: u16) -> Result<Vec<CdpTarget>> {
         const MAX_BYTES: usize = 256 * 1024;
         let mut header_end: Option<usize> = None;
         let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
 
         loop {
             let n = stream.read(&mut chunk).await?;
@@ -515,16 +528,33 @@ async fn fetch_local_json_list(port: u16) -> Result<Vec<CdpTarget>> {
                 header_end = Some(pos);
                 let hdrs = String::from_utf8_lossy(&buf[..pos]);
                 for line in hdrs.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = v.trim().parse::<usize>().ok();
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            let parsed = v.trim().parse::<usize>().ok();
+                            if let Some(len) = parsed {
+                                if len > MAX_BYTES {
+                                    return Err(anyhow!("CDP Content-Length exceeds 256 KiB"));
+                                }
+                                content_length = Some(len);
+                            }
+                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            is_chunked = true;
+                        }
                     }
                 }
             }
 
             if let (Some(h_end), Some(c_len)) = (header_end, content_length)
-                && buf.len() >= h_end + 4 + c_len
+                && let Some(total) = h_end.checked_add(4).and_then(|v| v.checked_add(c_len))
+                && buf.len() >= total
+            {
+                break;
+            }
+            if is_chunked
+                && let Some(h_end) = header_end
+                && decode_chunked_body(&buf[h_end + 4..]).is_ok()
             {
                 break;
             }
@@ -538,15 +568,6 @@ async fn fetch_local_json_list(port: u16) -> Result<Vec<CdpTarget>> {
                 "Unexpected CDP /json/list HTTP status: {status_line}"
             ));
         }
-
-        let is_chunked = headers.lines().skip(1).any(|line| {
-            line.split_once(':')
-                .map(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("transfer-encoding")
-                        && v.to_ascii_lowercase().contains("chunked")
-                })
-                .unwrap_or(false)
-        });
 
         let raw_body = &buf[h_end + 4..];
         let body_bytes = if is_chunked {
@@ -583,13 +604,22 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
             .with_context(|| format!("Invalid chunk size {size_str:?}"))?;
         input = &input[crlf + 2..];
         if size == 0 {
+            if !input.starts_with(b"\r\n") {
+                return Err(anyhow!("Incomplete chunked terminator"));
+            }
             break;
         }
-        if input.len() < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("Chunk size overflow"))?;
+        if input.len() < needed {
             return Err(anyhow!("Truncated chunked body"));
         }
+        if &input[size..size + 2] != b"\r\n" {
+            return Err(anyhow!("Missing CRLF after chunk payload"));
+        }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[needed..];
     }
     Ok(out)
 }
@@ -614,7 +644,7 @@ async fn wait_for_page_ws_url(port: u16, child: &mut Child) -> Result<String> {
             }
             return Err(anyhow!("Rejected non-loopback CDP WebSocket URL: {ws}"));
         }
-        sleep(Duration::from_millis(80)).await;
+        sleep(Duration::from_millis(25)).await;
     }
 
     Err(anyhow!(

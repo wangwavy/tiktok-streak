@@ -4,6 +4,7 @@ config.toml
 state.json
 target/
 *.log
+*.log.prev
 *.png
 *.tmp
 *.tmp.*
