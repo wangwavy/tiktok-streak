@@ -589,7 +589,6 @@ pub fn install_task(
 }
 
 #[cfg(target_os = "windows")]
-#[cfg(target_os = "windows")]
 fn windows_task_not_found(task_name: &str, stderr: &str, stdout: &str) -> bool {
     if is_not_found_output(stderr, stdout) {
         return true;

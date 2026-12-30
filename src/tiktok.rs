@@ -461,10 +461,11 @@ const recheckSent = async (recheck) => {
         return at >= 0 ? items.slice(at + 1) : null;
     };
     const matches = () => (itemsAfterAnchor() || []).filter(el => readItemText(el, multiline).includes(snippet));
-    // Wait up to 3s for history (including the anchor) to hydrate, then a short grace for any trailing bubble.
+    // Cached history can show the anchor well before the newest messages arrive from the server, and
+    // "absent" means a resend, so the message gets the full time after the anchor is there
     await waitUntil(document.body, () => itemsAfterAnchor() !== null, 3000);
     if (!itemsAfterAnchor()) return 'unknown';
-    await waitUntil(document.body, () => matches().length > 0, 300);
+    await waitUntil(document.body, () => matches().length > 0, 3000);
     const list = findMsgList();
     if (!list || !itemsAfterAnchor()) return 'unknown';
     const found = matches().filter(el => !isRejectedItem(el, list));
@@ -993,15 +994,18 @@ pub async fn run_sidebar_batch(
                 const preloadedOther = !!preloadUid && !cid.split(':').includes(preloadUid);
                 const paneChanged = () =>
                     readHeader() !== prevHeader || !!(prevLastNode && !prevLastNode.isConnected);
-                // Only the top row (when not preloaded for another target) can legitimately be
-                // auto-opened by TikTok. Non-first-row namesakes must strictly observe a pane change
-                // rather than accepting the previous friend's open chat on timeout.
+                // Only the top row or the preloaded chat can be open before the first click. Any other
+                // row with the same nickname has to change the pane, or it is somebody else's chat.
+                // TikTok may drop `?u=` from the URL, so a preloaded chat below the top row still counts
+                // when clicking it changes nothing.
+                const preloadedHere = !!preloadUid && cid === preloadCid;
                 const alreadyActive =
                     knownActive ||
                     (autoOpenedMatch &&
-                        isFirstRow &&
                         !preloadedOther &&
-                        (!twin || !(await waitUntil(document.body, paneChanged, 5000))));
+                        ((isFirstRow && !twin) ||
+                            ((isFirstRow || preloadedHere) &&
+                                !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500)))));
 
                 // Until the switch is confirmed no chat counts as open, the old one included.
                 // Save prevActiveCid so a timeout that never moved the pane doesn't lose track of it.
@@ -1277,7 +1281,11 @@ pub async fn run_sidebar_batch(
                             break;
                         }}
 
-                        if (currentActiveCid !== d.spec.cid) {{
+                        // A chat that timed out in pass 1 can still open later and take over the pane
+                        const headerNick = (h) => h.split('|')[0];
+                        const otherChatOpen = () => headerNick(readHeader()) !== headerNick(d.header);
+                        if (currentActiveCid !== d.spec.cid || otherChatOpen()) {{
+                            if (currentActiveCid === d.spec.cid) currentActiveCid = '';
                             const openBudget = Math.max(400, verifyDeadline - performance.now() - 800);
                             const opened = await openByCid(d.spec.cid, openBudget);
                             if (!opened.found || opened.switchFailed) {{
@@ -1310,7 +1318,8 @@ pub async fn run_sidebar_batch(
                         }}
 
                         const verifyWait = Math.min(1200, Math.max(150, verifyDeadline - performance.now() - 300));
-                        const v = await waitAndVerifyCurrentChat(d.spec.message, d.baseline, d.sentKey, verifyWait);
+                        let v = await waitAndVerifyCurrentChat(d.spec.message, d.baseline, d.sentKey, verifyWait);
+                        if (otherChatOpen()) v = {{ ok: false, terminal: false, error: 'Another chat opened during verification' }};
                         outMap.set(d.spec.idx, {{
                             idx: d.spec.idx,
                             // Terminal means TikTok itself showed the message as rejected
@@ -2447,6 +2456,55 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(mock.sends(ALICE).await, 0);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn earlier_message_that_loads_after_the_cached_history_is_not_sent_again() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addMessage('{ALICE}', '🔥', true, {{ syncDelay: 1200 }})"
+        );
+        let Some(mut mock) = Mock::open("late_sync", &setup).await else {
+            return;
+        };
+        let q = format!("'dom:' + chats['{ALICE}'].messages[2].id");
+        let anchor = mock.browser.eval_json(&q).await.unwrap();
+        let rc = Some(Recheck {
+            message: "🔥".into(),
+            anchors: vec![anchor.as_str().unwrap().to_string()],
+        });
+        let (res, _) = mock.send(&[(ALICE, rc)], 60).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(mock.sends(ALICE).await, 0);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn preloaded_chat_is_used_when_tiktok_drops_the_url_parameter() {
+        // Bob was opened by URL, sits below Alice, and clicking his row changes nothing
+        let setup = format!("addChat('{ALICE}', 'Alice'); addChat('{BOB}', 'Bob'); show('{BOB}')");
+        let Some(mut mock) = Mock::open("preload_url", &setup).await else {
+            return;
+        };
+        mock.preload = Some((BOB, "202"));
+        let (res, _) = mock.send(&[(BOB, None)], 60).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(mock.sends(BOB).await, 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn lost_message_is_not_confirmed_by_a_chat_that_opened_late() {
+        // Alice's message disappears, then Bob's chat with his own 🔥 only opens after all retries
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice', {{ behaviour: 'vanish' }}); addMessage('{ALICE}', 'hey', false); \
+             addChat('{BOB}', 'Bob', {{ openDelay: 12650 }})"
+        );
+        let Some(mut mock) = Mock::open("late_other", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(ALICE, None), (BOB, None)], 90).await;
+        assert_eq!(statuses(&res), ["unconfirmed", "failed"]);
         mock.close().await;
     }
 }

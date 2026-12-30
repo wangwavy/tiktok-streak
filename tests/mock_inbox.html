@@ -49,7 +49,7 @@
     const chat = chats[open];
     const have = new Set([...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')].map((el) => el._mockId));
     for (const m of chat.messages) {
-      if (have.has(m.id)) continue;
+      if (have.has(m.id) || m.syncAt > performance.now()) continue;
       const el = document.createElement('div');
       el.dataset.e2e = 'dm-new-chat-item';
       el._mockId = m.id;
@@ -95,6 +95,11 @@
     document.querySelector('[data-e2e="chat-uniqueid"]').textContent = '@' + chat.uid;
     document.querySelector('[data-e2e="dm-new-send-btn"]').onclick = () => send(cid);
     setTimeout(() => open === cid && renderList(), chat.historyDelay || 0);
+    // Messages the browser has not cached yet come in from the server a moment after the others
+    for (const m of chat.messages.filter((m) => m.syncDelay)) {
+      m.syncAt = performance.now() + m.syncDelay;
+      setTimeout(() => open === cid && renderList(), m.syncDelay + 10);
+    }
   };
 
   const send = (cid) => {

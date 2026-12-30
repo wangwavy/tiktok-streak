@@ -923,6 +923,11 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     atomic_write(path, content.as_bytes())
 }
 
+/// Saves a config the user edited by hand exactly as written, with their comments.
+pub fn save_config_text(path: &Path, text: &[u8]) -> Result<()> {
+    atomic_write(path, text)
+}
+
 pub fn load_state(path: &Path) -> Result<State> {
     if !path.exists() {
         return Ok(State::default());
@@ -949,6 +954,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<()> {
+        // A killed run with the same process ID may have left this file behind
+        let _ = fs::remove_file(&tmp);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -1168,6 +1175,22 @@ mod tests {
         assert_eq!(reloaded.schedule, cfg.schedule);
         assert_eq!(reloaded.behavior, cfg.behavior);
         assert_eq!(reloaded.targets.len(), cfg.targets.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_temp_file_of_a_killed_run_does_not_block_saving() {
+        let dir = std::env::temp_dir().join(format!("tts_tmp_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        // Process IDs get reused, always so in a container
+        let next = TMP_COUNTER.load(Ordering::Relaxed);
+        for seq in next..next + 50 {
+            let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+            fs::write(tmp, "{").unwrap();
+        }
+        save_state(&path, &State::default()).unwrap();
+        assert!(load_state(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

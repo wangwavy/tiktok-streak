@@ -11,7 +11,7 @@ use config::{
     Config, SentRecord, State, Target, is_discord_webhook, is_slack_webhook, load_config,
     load_or_default_config, load_state, local_now_parts, local_snapshot, local_time_now,
     parse_and_validate_days, parse_discord_allowed_mentions, redact_webhook_url, resolve_base_dir,
-    save_config, save_state,
+    save_config, save_config_text, save_state,
 };
 use lock::{LockError, RunLock};
 use serde_json::json;
@@ -1495,15 +1495,13 @@ fn cmd_config(
                 let bytes = std::fs::read(config_path).with_context(|| {
                     format!("Failed reading {} for editing", config_path.display())
                 })?;
-                std::fs::write(&tmp_edit, &bytes).with_context(|| {
-                    format!("Failed writing {} for editing", tmp_edit.display())
-                })?;
+                save_config_text(&tmp_edit, &bytes)?;
                 Some(bytes)
             } else {
                 save_config(&tmp_edit, &Config::default())?;
                 None
             };
-            let guard = TempFileGuard(Some(tmp_edit.clone()));
+            let mut guard = TempFileGuard(Some(tmp_edit.clone()));
 
             let (prog, args) = resolve_editor_command()?;
             let status = std::process::Command::new(&prog)
@@ -1529,11 +1527,15 @@ fn cmd_config(
                 None
             };
             if current_bytes != original_bytes {
+                guard.0 = None;
                 return Err(anyhow!(
-                    "config.toml was modified by another command while your editor was open; aborting to avoid overwriting those changes"
+                    "config.toml was modified by another command while your editor was open, so it was left alone. Your edit is in {}",
+                    tmp_edit.display()
                 ));
             }
-            save_config(config_path, &cfg)?;
+            let edited = std::fs::read(&tmp_edit)
+                .with_context(|| format!("Failed reading {}", tmp_edit.display()))?;
+            save_config_text(config_path, &edited)?;
             drop(guard);
             println!("Config validated & saved ({} targets).", cfg.targets.len());
 
