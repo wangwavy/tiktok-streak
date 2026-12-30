@@ -2069,18 +2069,22 @@ mod tests {
         let setup = format!(
             "addChat('{ALICE}', 'P GROUP'); \
              addChat('{BOB}', 'Bob', {{ preview: 'see you in P GROUP later' }}); \
-             show('{ALICE}')"
+             show('{ALICE}'); \
+             window.waited = []; \
+             const realTimeout = window.setTimeout; \
+             window.setTimeout = (f, ms) => realTimeout(() => {{ waited.push(ms); f(); }}, ms)"
         );
         let Some(mut mock) = Mock::open("preview_twin", &setup).await else {
             return;
         };
-        let t0 = Instant::now();
         let (res, _) = mock.send(&[(ALICE, None)], 90).await;
         assert_eq!(statuses(&res), ["ok"]);
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "should not stall 1.5s-5s when top row has no same-nickname sibling (took {:?})",
-            t0.elapsed()
+        // Looks at which waits ran out, not at the clock, because a busy CI machine is slow by itself
+        let js = "waited.filter((ms) => ms === 1500 || ms === 5000).length";
+        let stalls = mock.browser.eval_json(js).await.unwrap();
+        assert_eq!(
+            stalls, 0,
+            "should not wait for the pane to change when no other row has the same nickname"
         );
         mock.close().await;
     }
