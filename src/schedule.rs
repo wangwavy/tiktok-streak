@@ -93,6 +93,11 @@ pub fn escape_systemd_path(path: &str) -> Result<String> {
             "Systemd WorkingDirectory must be an absolute path: {path:?}"
         ));
     }
+    if path.ends_with('\\') || path.trim() != path {
+        return Err(anyhow!(
+            "Systemd WorkingDirectory cannot end with '\\' or have surrounding whitespace: {path:?}"
+        ));
+    }
     Ok(path.replace('%', "%%"))
 }
 
@@ -139,7 +144,7 @@ pub fn current_windows_user_id() -> Option<String> {
 /// - Daily CalendarTrigger at `schedule.time` (default 00:00 / 12:00 AM)
 /// - Optional LogonTrigger with `<UserId>` before `<Delay>` (non-elevated compatible)
 /// - `StartWhenAvailable = true`, `RunOnlyIfNetworkAvailable = true`, `IgnoreNew`
-/// - `ExecutionTimeLimit` sized >= `run_timeout_secs + 120s` (minimum 10 min)
+/// - `ExecutionTimeLimit` with room for every retry (minimum 10 min)
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_windows_task_xml(
     cfg: &ScheduleConfig,
@@ -154,7 +159,7 @@ pub fn build_windows_task_xml(
 
     let log_file = base_dir.join("last-run.log");
     let args = format!(
-        "--dir {} run --log-file {}",
+        "--dir {} run --retry --log-file {}",
         quote_windows_arg(&base_dir.display().to_string()),
         quote_windows_arg(&log_file.display().to_string())
     );
@@ -179,6 +184,8 @@ pub fn build_windows_task_xml(
         String::new()
     };
 
+    // Task Scheduler only uses this when the program can't be started at all, not when it exits with
+    // an error. Failed runs are retried by `run --retry`.
     let restart_block = if cfg.retry_count > 0 {
         format!(
             "    <RestartOnFailure>\n      <Interval>PT{}M</Interval>\n      <Count>{}</Count>\n    </RestartOnFailure>\n",
@@ -188,7 +195,12 @@ pub fn build_windows_task_xml(
         String::new()
     };
 
-    let exec_limit_secs = run_timeout_secs.saturating_add(120).max(600);
+    let retries = u64::from(cfg.retry_count);
+    let exec_limit_secs = run_timeout_secs
+        .saturating_add(120)
+        .saturating_mul(retries + 1)
+        .saturating_add(retries * u64::from(cfg.retry_interval_mins) * 60)
+        .max(600);
     let wake = if cfg.wake_to_run { "true" } else { "false" };
     let exe_xml = xml_escape(&exe_path.display().to_string());
     let args_xml = xml_escape(&args);
@@ -298,6 +310,7 @@ pub fn build_macos_launchd_plist(
     <string>--dir</string>
     <string>{dir}</string>
     <string>run</string>
+    <string>--retry</string>
     <string>--log-file</string>
     <string>{log}</string>
   </array>
@@ -425,7 +438,7 @@ pub fn build_crontab_block(
     let (hour, minute) = cfg.parse_hh_mm()?;
     let log_file = base_dir.join("last-run.log");
     let run_cmd = format!(
-        "{} --dir {} run --log-file {}",
+        "{} --dir {} run --retry --log-file {}",
         quote_posix_arg(&exe_path.display().to_string())?,
         quote_posix_arg(&base_dir.display().to_string())?,
         quote_posix_arg(&log_file.display().to_string())?,
@@ -506,6 +519,20 @@ pub fn upsert_crontab_block(
     Ok(out)
 }
 
+/// Matches a macOS `XPC_SERVICE_NAME` against the exact LaunchAgent label for `task_name`.
+pub fn macos_service_matches(service_name: &str, task_name: &str) -> bool {
+    macos_launchd_label(task_name)
+        .map(|label| service_name == label)
+        .unwrap_or(false)
+}
+
+/// True inside a run that launchd started for `task_name`. Reloading or unloading that agent from
+/// inside its own run terminates this process. The other schedulers let a task replace itself.
+pub fn running_as_scheduled_task_for(task_name: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| macos_service_matches(&n, task_name))
+}
+
 // ───────────────────────────── Windows implementation ─────────────────────────────
 
 #[cfg(target_os = "windows")]
@@ -562,6 +589,26 @@ pub fn install_task(
 }
 
 #[cfg(target_os = "windows")]
+fn windows_task_not_found(task_name: &str, stderr: &str, stdout: &str) -> bool {
+    if is_not_found_output(stderr, stdout) {
+        return true;
+    }
+    // Locale-independent fallback for non-English Windows where schtasks.exe localizes its errors.
+    // `task_name` is already validated to `[A-Za-z0-9_-]+`.
+    if validate_task_name(task_name).is_err() {
+        return false;
+    }
+    let ps_cmd = format!(
+        "if (Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 2 }}"
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .output()
+        .map(|o| o.status.code() == Some(2))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
 pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     // Defense in depth: reject wildcards (`*`), path traversal (`\`), or spaces before calling schtasks.
     validate_task_name(task_name)?;
@@ -574,7 +621,7 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(task_name, &stderr, &stdout) {
         return Ok(false);
     }
     Err(anyhow!(
@@ -603,7 +650,7 @@ pub fn task_exists(cfg: &ScheduleConfig) -> Result<bool> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(&cfg.task_name, &stderr, &stdout) {
         return Ok(false);
     }
     Err(anyhow!(
@@ -628,7 +675,7 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(&cfg.task_name, &stderr, &stdout) {
         return Ok(None);
     }
     Err(anyhow!(
@@ -663,17 +710,29 @@ fn macos_gui_domain() -> String {
 
 #[cfg(target_os = "macos")]
 fn unload_macos_agent(domain: &str, label: &str, plist_path: &Path) {
-    let _ = Command::new("launchctl")
+    let booted_label = Command::new("launchctl")
         .args(["bootout", &format!("{domain}/{label}")])
-        .output();
-    let _ = Command::new("launchctl")
-        .args(["bootout", domain])
-        .arg(plist_path)
-        .output();
-    let _ = Command::new("launchctl")
-        .args(["unload", "-w"])
-        .arg(plist_path)
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let booted_plist = if !booted_label && plist_path.exists() {
+        Command::new("launchctl")
+            .args(["bootout", domain])
+            .arg(plist_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    // Only fall back to legacy `unload` when bootout did not unload it, and never pass `-w`
+    // (which persists a disabled override in launchd's DB that blocks future `bootstrap` calls).
+    if !booted_label && !booted_plist && plist_path.exists() {
+        let _ = Command::new("launchctl")
+            .arg("unload")
+            .arg(plist_path)
+            .output();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -700,6 +759,10 @@ pub fn install_task(
 
     let domain = macos_gui_domain();
     unload_macos_agent(&domain, &label, &plist_path);
+    // Clear any stale disabled override before bootstrapping the LaunchAgent
+    let _ = Command::new("launchctl")
+        .args(["enable", &format!("{domain}/{label}")])
+        .output();
 
     let out = Command::new("launchctl")
         .args(["bootstrap", &domain])
@@ -735,10 +798,17 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     let label = macos_launchd_label(task_name)?;
     let existed = plist_path.exists();
     let domain = macos_gui_domain();
-    unload_macos_agent(&domain, &label, &plist_path);
+    // From inside this agent's own run, `bootout` terminates this process, so remove the plist first
+    let from_own_run = running_as_scheduled_task_for(task_name);
+    if !from_own_run {
+        unload_macos_agent(&domain, &label, &plist_path);
+    }
     if existed {
         std::fs::remove_file(&plist_path)
             .with_context(|| format!("Failed removing {}", plist_path.display()))?;
+    }
+    if from_own_run {
+        unload_macos_agent(&domain, &label, &plist_path);
     }
     Ok(existed)
 }
@@ -946,10 +1016,18 @@ pub fn install_task(
         return Ok(());
     }
 
-    // Fallback: user crontab
+    // Fallback: user crontab (also remove any stale systemd user units for the same task)
     let existing = read_user_crontab()?;
     let updated = upsert_crontab_block(&existing, cfg, exe_path, base_dir)?;
-    write_user_crontab(&updated)
+    write_user_crontab(&updated)?;
+    if let Ok(unit) = linux_systemd_unit_name(&cfg.task_name)
+        && let Ok(dir) = systemd_user_dir()
+    {
+        for ext in ["timer", "service"] {
+            let _ = std::fs::remove_file(dir.join(format!("{unit}.{ext}")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1068,11 +1146,12 @@ mod tests {
         .unwrap();
 
         assert!(xml.contains("<StartBoundary>2026-01-01T00:00:00</StartBoundary>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT1020S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT4440S</ExecutionTimeLimit>"));
         let uid_pos = xml.find("<UserId>PC\\alice</UserId>").unwrap();
         let delay_pos = xml.find("<Delay>PT45S</Delay>").unwrap();
         assert!(uid_pos < delay_pos, "<UserId> must precede <Delay> per XSD");
         assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("tiktok-streak&quot; run --retry --log-file"));
     }
 
     #[test]
@@ -1115,6 +1194,7 @@ mod tests {
         assert!(plist.contains("<integer>9</integer>"));
         assert!(plist.contains("<integer>15</integer>"));
         assert!(plist.contains("<true/>"));
+        assert!(plist.contains("<string>--retry</string>"));
         assert!(plist.contains("tiktok &amp; friends"));
     }
 
@@ -1142,6 +1222,8 @@ mod tests {
         assert!(svc.contains("WorkingDirectory=/home/alice/my dir 100%%\n"));
         assert!(svc.contains("RuntimeMaxSec=300"));
         assert!(svc.contains("Restart=on-failure"));
+        // systemd does the retrying itself
+        assert!(!svc.contains("--retry"));
         assert!(svc.contains("RestartSec=120"));
         assert!(svc.contains("StartLimitBurst=4"));
         assert!(timer.contains("OnCalendar=*-*-* 00:05:00"));
@@ -1169,6 +1251,7 @@ mod tests {
         assert!(updated.contains("0 1 * * * /usr/bin/backup"));
         assert!(updated.contains("# BEGIN tiktok-streak:TikTokStreak"));
         assert!(updated.contains("30 6 * * * '/usr/local/bin/tiktok-streak'"));
+        assert_eq!(updated.matches(" run --retry --log-file ").count(), 2);
         assert!(updated.contains("'/home/o'\\''brien/100\\% streak'"));
         assert!(updated.contains("@reboot sleep 30 && "));
 
@@ -1215,6 +1298,21 @@ mod tests {
             r#""a\\b\"c%%d$$e""#
         );
         assert!(quote_systemd_arg("bad\nline").is_err());
+        assert_eq!(
+            escape_systemd_path("/home/100% dir").unwrap(),
+            "/home/100%% dir"
+        );
+        assert!(escape_systemd_path("relative/path").is_err());
+        assert!(escape_systemd_path("/trailing/backslash\\").is_err());
+        assert!(escape_systemd_path("/trailing/space ").is_err());
+        assert!(macos_service_matches(
+            "com.tiktokstreak.tiktokstreak",
+            "TikTokStreak"
+        ));
+        assert!(!macos_service_matches(
+            "com.tiktokstreak.other",
+            "TikTokStreak"
+        ));
     }
 
     #[test]

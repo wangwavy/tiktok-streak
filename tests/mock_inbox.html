@@ -1,0 +1,125 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Fake TikTok inbox for the send tests. Same data-e2e hooks as the real page, no network. -->
+<style>
+  #side { position: absolute; left: 0; width: 300px; height: 800px; overflow-y: auto; }
+  #pane { position: absolute; left: 320px; width: 900px; height: 800px; }
+  [data-e2e="dm-new-chat-item"] { display: flex; }
+  [data-e2e="dm-new-chat-item"].mine { justify-content: flex-end; }
+</style>
+<div id="side" data-e2e="dm-new-conversation-list"></div>
+<div id="pane"></div>
+<script>
+  let nextId = 7000000000000000100n;
+  let nextUuid = 1;
+  const newId = (fiberUuid) => fiberUuid
+    ? `8bd73479-9c7d-45bf-87b2-${String(nextUuid++).padStart(12, '0')}`
+    : String(nextId++);
+  const chats = {};
+  let open = null;
+
+  const attachMockFiber = (el, uuid) => {
+    // Mirrors live TikTok Web: clientId on memoizedProps at depth 7-10, React key at depth 10.
+    let node = { key: uuid, memoizedProps: { clientId: uuid }, return: null }; // d=10
+    for (let d = 9; d >= 0; d--) {
+      const memoizedProps = (d === 7 || d === 8) ? { clientId: uuid } : {};
+      node = { key: null, memoizedProps, return: node };
+    }
+    el['__reactFiber$mock'] = node;
+  };
+
+  const addMessage = (cid, text, mine = true, extra = {}) =>
+    chats[cid].messages.push({ id: newId(chats[cid].fiberUuid), text, mine, ...extra });
+
+  // behaviour: what pressing send does in this chat (see `send` below)
+  const addChat = (cid, nick, opts = {}) => {
+    chats[cid] = { nick, uid: cid.split(':').pop(), messages: [], behaviour: 'ok', sends: 0, ...opts };
+    if (!opts.empty) { addMessage(cid, '🔥'); addMessage(cid, 'hey', false); addMessage(cid, '🔥'); }
+    const row = document.createElement('div');
+    row.dataset.conversationId = cid;
+    row.innerHTML = '<div data-e2e="dm-new-conversation-item"><span data-e2e="dm-new-conversation-nickname"></span><small class="preview"></small></div>';
+    row.querySelector('span').textContent = nick;
+    if (opts.preview) row.querySelector('.preview').textContent = opts.preview;
+    row.onclick = () => { if (open !== cid) setTimeout(() => show(cid), chats[cid].openDelay || 20); };
+    document.getElementById('side').append(row);
+  };
+
+  const renderList = () => {
+    const list = document.querySelector('[data-e2e="dm-new-message-list"]');
+    const chat = chats[open];
+    const have = new Set([...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')].map((el) => el._mockId));
+    for (const m of chat.messages) {
+      if (have.has(m.id) || m.syncAt > performance.now()) continue;
+      const el = document.createElement('div');
+      el.dataset.e2e = 'dm-new-chat-item';
+      el._mockId = m.id;
+      if (m.containerKey) {
+        let node = { key: m.containerKey, return: null };
+        for (let d = 0; d < 8; d++) node = { key: null, return: node };
+        el['__reactFiber$mock'] = node;
+      } else if (m.noId) {
+        // no ID anywhere
+      } else if (chat.fiberUuid) {
+        attachMockFiber(el, m.id);
+      } else {
+        el.dataset.messageId = m.id;
+      }
+      if (m.mine) el.className = 'mine';
+      const bubble = document.createElement('span');
+      bubble.innerText = m.text;
+      el.append(bubble);
+      if (m.failed && !m.wrapFail) el.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
+      let node = el;
+      if (m.wrapFail) {
+        const wrap = document.createElement('div');
+        wrap.className = 'msg-wrap';
+        wrap.append(el);
+        wrap.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
+        node = wrap;
+      }
+      if (m.prepend) list.prepend(node);
+      else list.append(node);
+    }
+  };
+
+  const show = (cid) => {
+    open = cid;
+    const chat = chats[cid];
+    document.getElementById('pane').innerHTML =
+      '<b data-e2e="dm-new-chat-nickname"></b><i data-e2e="chat-uniqueid"></i>' +
+      '<div data-e2e="dm-new-message-list"></div>' +
+      '<div data-e2e="dm-new-chat-bottom"><div data-e2e="message-input-area">' +
+      '<div contenteditable="true" role="textbox" style="min-height:20px"></div></div>' +
+      '<button data-e2e="dm-new-send-btn">Send</button></div>';
+    document.querySelector('[data-e2e="dm-new-chat-nickname"]').textContent = chat.nick;
+    document.querySelector('[data-e2e="chat-uniqueid"]').textContent = '@' + chat.uid;
+    document.querySelector('[data-e2e="dm-new-send-btn"]').onclick = () => send(cid);
+    setTimeout(() => open === cid && renderList(), chat.historyDelay || 0);
+    // Messages the browser has not cached yet come in from the server a moment after the others
+    for (const m of chat.messages.filter((m) => m.syncDelay)) {
+      m.syncAt = performance.now() + m.syncDelay;
+      setTimeout(() => open === cid && renderList(), m.syncDelay + 10);
+    }
+  };
+
+  const send = (cid) => {
+    const chat = chats[cid];
+    const box = document.querySelector('[contenteditable]');
+    const text = box.innerText;
+    chat.sends++;
+    if (chat.behaviour === 'stuck') return;             // click does nothing, text stays in the box
+    box.textContent = '';
+    if (chat.behaviour === 'vanish') {
+      if (chat.friendReply) {
+        addMessage(cid, chat.friendReply, false);
+        renderList();
+      }
+      return;            // box clears but our bubble never shows up
+    }
+    addMessage(cid, text, true, { failed: chat.behaviour === 'rejected' });
+    renderList();
+    if (chat.behaviour === 'captcha')
+      document.body.insertAdjacentHTML('beforeend', '<div id="captcha_container">Verify to continue</div>');
+    if (chat.behaviour === 'reload') setTimeout(() => location.reload(), 50);
+  };
+</script>

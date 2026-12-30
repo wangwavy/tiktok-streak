@@ -11,10 +11,11 @@ use config::{
     Config, SentRecord, State, Target, is_discord_webhook, is_slack_webhook, load_config,
     load_or_default_config, load_state, local_now_parts, local_snapshot, local_time_now,
     parse_and_validate_days, parse_discord_allowed_mentions, redact_webhook_url, resolve_base_dir,
-    save_config, save_state,
+    save_config, save_config_text, save_state,
 };
 use lock::{LockError, RunLock};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,7 +75,7 @@ enum Commands {
         #[arg(long)]
         days: Option<String>,
         /// Optional send priority (lower numbers run first; default 0)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         priority: Option<i32>,
     },
     /// Remove a friend or group from config.toml by exact label/ID or unique substring
@@ -153,6 +154,9 @@ enum Commands {
         /// Skip automatic scheduled task sync on this run
         #[arg(long)]
         no_schedule_sync: bool,
+        /// Retry failed runs per `schedule.retry_count` (set by the scheduled task)
+        #[arg(long, hide = true, conflicts_with_all = ["headed", "force", "only", "message"])]
+        retry: bool,
         /// Append run output into a log file (rotates automatically above 512 KiB)
         #[arg(long)]
         log_file: Option<PathBuf>,
@@ -190,57 +194,96 @@ enum ScheduleAction {
 struct Logger {
     path: Option<PathBuf>,
     file: Option<std::fs::File>,
+    bytes: u64,
+    rotation_failed: bool,
 }
 
 impl Logger {
-    fn open_file(p: &Path) -> Option<std::fs::File> {
+    fn open_file(p: &Path, write_header: bool) -> (Option<std::fs::File>, u64, bool) {
+        let mut rotation_failed = false;
         if let Ok(meta) = std::fs::metadata(p)
             && meta.len() > MAX_LOG_BYTES
         {
             let backup = p.with_extension("log.prev");
-            let _ = std::fs::rename(p, backup);
+            if let Err(err) = std::fs::rename(p, &backup) {
+                eprintln!(
+                    "Warning: could not rotate log file {} -> {}: {err}",
+                    p.display(),
+                    backup.display()
+                );
+                rotation_failed = true;
+            }
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
-        let (date, time) = local_now_parts();
-        let _ = writeln!(f, "\n--- run {date} {time} ---");
-        Some(f)
+        let mut f = match OpenOptions::new().create(true).append(true).open(p) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("Warning: could not open log file {}: {err}", p.display());
+                return (None, 0, rotation_failed);
+            }
+        };
+        let mut bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if write_header {
+            let (date, time) = local_now_parts();
+            let hdr = format!("\n--- run {date} {time} ---\n");
+            if f.write_all(hdr.as_bytes()).is_ok() {
+                bytes = bytes.saturating_add(hdr.len() as u64);
+            }
+        }
+        (Some(f), bytes, rotation_failed)
     }
 
     fn new(path: Option<&Path>) -> Self {
         let owned = path.map(Path::to_path_buf);
-        let file = owned.as_deref().and_then(Self::open_file);
-        Self { path: owned, file }
+        let (file, bytes, rotation_failed) = match owned.as_deref() {
+            Some(p) => Self::open_file(p, true),
+            None => (None, 0, false),
+        };
+        Self {
+            path: owned,
+            file,
+            bytes,
+            rotation_failed,
+        }
     }
 
     fn rotate_if_needed(&mut self) {
         let Some(ref p) = self.path else {
             return;
         };
-        let needs_rotate = self
-            .file
-            .as_ref()
-            .and_then(|f| f.metadata().ok())
-            .map(|m| m.len() > MAX_LOG_BYTES)
-            .unwrap_or(false);
-        if needs_rotate {
+        if self.rotation_failed {
+            return;
+        }
+        if self.bytes > MAX_LOG_BYTES {
             self.file = None;
-            self.file = Self::open_file(p);
+            let (file, bytes, failed) = Self::open_file(p, false);
+            self.file = file;
+            self.bytes = bytes;
+            self.rotation_failed = failed;
+        }
+    }
+
+    fn write_line(&mut self, line: &str) {
+        self.rotate_if_needed();
+        if let Some(f) = &mut self.file
+            && f.write_all(line.as_bytes()).is_ok()
+        {
+            self.bytes = self.bytes.saturating_add(line.len() as u64);
         }
     }
 
     fn info(&mut self, msg: &str) {
         println!("{msg}");
-        self.rotate_if_needed();
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "[{}] {msg}", local_time_now());
+        if self.file.is_some() {
+            let line = format!("[{}] {msg}\n", local_time_now());
+            self.write_line(&line);
         }
     }
 
     fn error(&mut self, msg: &str) {
         eprintln!("{msg}");
-        self.rotate_if_needed();
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "[{}] ERROR: {msg}", local_time_now());
+        if self.file.is_some() {
+            let line = format!("[{}] ERROR: {msg}\n", local_time_now());
+            self.write_line(&line);
         }
     }
 }
@@ -337,10 +380,12 @@ async fn real_main() -> Result<ExitCode> {
                     "disabled"
                 } else if !t.is_scheduled_for_weekday(snap.weekday) {
                     "off-day"
-                } else if last.map(|r| r.date.as_str()) == Some(snap.date.as_str()) {
-                    "sent today"
                 } else {
-                    "due"
+                    match last.filter(|r| r.date == snap.date) {
+                        Some(r) if r.confirmed => "sent today",
+                        Some(_) => "sent today, not confirmed",
+                        None => "due",
+                    }
                 };
                 let kind = if t.is_group { "group" } else { "dm" };
                 let last_str = last
@@ -529,7 +574,9 @@ async fn real_main() -> Result<ExitCode> {
                 .find(|t| t.same_identity(&new_target))
             {
                 let old_key = existing.state_key();
-                existing.label = new_target.label.clone();
+                if let Some(custom_label) = cleaned_label {
+                    existing.label = custom_label;
+                }
                 if new_target.user_id.is_some() {
                     existing.user_id = new_target.user_id.clone();
                 }
@@ -738,6 +785,11 @@ async fn real_main() -> Result<ExitCode> {
                             cfg.schedule.task_name
                         );
                     }
+                    if cfg.schedule.enabled {
+                        println!(
+                            "Note: `schedule.enabled` is still true in config.toml; run `tiktok-streak config set schedule.enabled false` or the next run will reinstall it."
+                        );
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -750,6 +802,7 @@ async fn real_main() -> Result<ExitCode> {
             message,
             verbose,
             no_schedule_sync,
+            retry,
             log_file,
         } => {
             if let Some(ref flt) = only
@@ -763,7 +816,7 @@ async fn real_main() -> Result<ExitCode> {
                 return Err(anyhow!("`--message` cannot be empty"));
             }
 
-            let _lock = match RunLock::acquire(&base_dir) {
+            let lock = match RunLock::acquire(&base_dir) {
                 Ok(l) => l,
                 Err(LockError::AlreadyHeld) => {
                     println!("[SKIP] Another tiktok-streak process is already running.");
@@ -793,6 +846,26 @@ async fn real_main() -> Result<ExitCode> {
 
             if !no_schedule_sync {
                 sync_schedule_if_needed(&cfg, &mut state, &state_path, &base_dir, &mut log, false);
+            }
+
+            if retry {
+                let mut shutdown = ShutdownSignal::new();
+                let outcome = run_with_retries(
+                    &base_dir,
+                    &config_path,
+                    &state_path,
+                    &profile_dir,
+                    Some(lock),
+                    verbose,
+                    "RUN",
+                    &mut log,
+                    &mut shutdown,
+                )
+                .await;
+                return Ok(match outcome {
+                    CycleOutcome::Completed => ExitCode::SUCCESS,
+                    CycleOutcome::Failed | CycleOutcome::Shutdown => ExitCode::FAILURE,
+                });
             }
 
             let effective_headed = headed || !cfg.behavior.headless;
@@ -951,39 +1024,81 @@ fn remaining_until(
     Some(Duration::from_millis(millis))
 }
 
+/// Runs today's sends, retrying per `schedule.retry_count`. Used by the daemon and by scheduled
+/// runs, because Task Scheduler, launchd and cron don't rerun a program that exits with an error.
 #[allow(clippy::too_many_arguments)]
-async fn run_daemon_cycle(
+async fn run_with_retries(
     base_dir: &Path,
     config_path: &Path,
     state_path: &Path,
     profile_dir: &Path,
+    mut initial_lock: Option<RunLock>,
     verbose: bool,
+    tag: &str,
     log: &mut Logger,
     shutdown: &mut ShutdownSignal,
 ) -> CycleOutcome {
     log.rotate_if_needed();
-    let cfg = match load_config(config_path) {
+    let initial_cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
-            log.error(&format!("[DAEMON] Config error: {err:#}"));
+            log.error(&format!("[{tag}] Config error: {err:#}"));
             return CycleOutcome::Failed;
         }
     };
 
-    let max_attempts = u32::from(cfg.schedule.retry_count) + 1;
-    let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+    let mut max_attempts = u32::from(initial_cfg.schedule.retry_count) + 1;
+    let mut attempt = 1u32;
 
-    for attempt in 1..=max_attempts {
-        let _lock = match RunLock::acquire(base_dir) {
-            Ok(l) => l,
-            Err(LockError::AlreadyHeld) => {
-                log.info("[DAEMON] Another tiktok-streak process is active; skipping cycle.");
-                return CycleOutcome::Completed;
+    while attempt <= max_attempts {
+        let cfg = match load_config(config_path) {
+            Ok(c) => {
+                max_attempts = u32::from(c.schedule.retry_count) + 1;
+                c
             }
-            Err(LockError::Io(err)) => {
-                log.error(&format!("[DAEMON] Lock error: {err:#}"));
+            Err(err) => {
+                log.error(&format!("[{tag}] Config error: {err:#}"));
                 return CycleOutcome::Failed;
             }
+        };
+        let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+
+        let lock = match initial_lock.take() {
+            Some(l) => l,
+            None => match RunLock::acquire(base_dir) {
+                Ok(l) => l,
+                Err(LockError::AlreadyHeld) if attempt == 1 => {
+                    log.info(&format!(
+                        "[{tag}] Another tiktok-streak process is active; skipping cycle."
+                    ));
+                    return CycleOutcome::Completed;
+                }
+                Err(LockError::AlreadyHeld) => {
+                    log.info(&format!(
+                        "[{tag}] Attempt {attempt}/{max_attempts}: another tiktok-streak process holds the lock."
+                    ));
+                    if attempt < max_attempts {
+                        log.info(&format!(
+                            "[{tag}] Retrying in {}m...",
+                            cfg.schedule.retry_interval_mins
+                        ));
+                        tokio::select! {
+                            _ = sleep(retry_wait) => {}
+                            _ = shutdown.wait() => {
+                                log.info(&format!("[{tag}] Shutdown signal received during retry backoff."));
+                                return CycleOutcome::Shutdown;
+                            }
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return CycleOutcome::Failed;
+                }
+                Err(LockError::Io(err)) => {
+                    log.error(&format!("[{tag}] Lock error: {err:#}"));
+                    return CycleOutcome::Failed;
+                }
+            },
         };
 
         let mut state = match load_state(state_path) {
@@ -1031,7 +1146,7 @@ async fn run_daemon_cycle(
                 }
             }
             _ = shutdown.wait() => {
-                log.info("[DAEMON] Shutdown signal received during run.");
+                log.info(&format!("[{tag}] Shutdown signal received during run."));
                 CycleOutcome::Shutdown
             }
         };
@@ -1043,18 +1158,19 @@ async fn run_daemon_cycle(
 
         if attempt < max_attempts {
             log.info(&format!(
-                "[DAEMON] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
+                "[{tag}] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
                 cfg.schedule.retry_interval_mins
             ));
-            drop(_lock);
+            drop(lock);
             tokio::select! {
                 _ = sleep(retry_wait) => {}
                 _ = shutdown.wait() => {
-                    log.info("[DAEMON] Shutdown signal received during retry backoff.");
+                    log.info(&format!("[{tag}] Shutdown signal received during retry backoff."));
                     return CycleOutcome::Shutdown;
                 }
             }
         }
+        attempt += 1;
     }
     CycleOutcome::Failed
 }
@@ -1082,12 +1198,14 @@ async fn cmd_daemon(
 
     if !no_startup_run
         && initial_cfg.schedule.run_on_boot
-        && run_daemon_cycle(
+        && run_with_retries(
             base_dir,
             config_path,
             state_path,
             profile_dir,
+            None,
             verbose,
+            "DAEMON",
             &mut log,
             &mut shutdown,
         )
@@ -1161,12 +1279,14 @@ async fn cmd_daemon(
             continue;
         }
 
-        if run_daemon_cycle(
+        if run_with_retries(
             base_dir,
             config_path,
             state_path,
             profile_dir,
+            None,
             verbose,
+            "DAEMON",
             &mut log,
             &mut shutdown,
         )
@@ -1371,13 +1491,16 @@ fn cmd_config(
             // Edit a temporary copy (with .toml extension for syntax highlighting) so invalid syntax
             // never leaves a broken config.toml on disk.
             let tmp_edit = base_dir.join(format!("config.tmp.{}.toml", std::process::id()));
-            if config_path.exists() {
-                std::fs::copy(config_path, &tmp_edit).with_context(|| {
-                    format!("Failed copying {} for editing", config_path.display())
+            let original_bytes = if config_path.exists() {
+                let bytes = std::fs::read(config_path).with_context(|| {
+                    format!("Failed reading {} for editing", config_path.display())
                 })?;
+                save_config_text(&tmp_edit, &bytes)?;
+                Some(bytes)
             } else {
                 save_config(&tmp_edit, &Config::default())?;
-            }
+                None
+            };
             let mut guard = TempFileGuard(Some(tmp_edit.clone()));
 
             let (prog, args) = resolve_editor_command()?;
@@ -1396,9 +1519,24 @@ fn cmd_config(
                 .context("Edited config failed validation; original config.toml left untouched")?;
 
             let _lock = RunLock::acquire_anyhow(base_dir)?;
-            std::fs::rename(&tmp_edit, config_path)
-                .with_context(|| format!("Failed replacing {}", config_path.display()))?;
-            guard.0 = None;
+            let current_bytes = if config_path.exists() {
+                Some(std::fs::read(config_path).with_context(|| {
+                    format!("Failed re-reading {} before save", config_path.display())
+                })?)
+            } else {
+                None
+            };
+            if current_bytes != original_bytes {
+                guard.0 = None;
+                return Err(anyhow!(
+                    "config.toml was modified by another command while your editor was open, so it was left alone. Your edit is in {}",
+                    tmp_edit.display()
+                ));
+            }
+            let edited = std::fs::read(&tmp_edit)
+                .with_context(|| format!("Failed reading {}", tmp_edit.display()))?;
+            save_config_text(config_path, &edited)?;
+            drop(guard);
             println!("Config validated & saved ({} targets).", cfg.targets.len());
 
             let mut state = load_state(state_path)?;
@@ -1496,7 +1634,7 @@ async fn cmd_login(
     profile_dir: &Path,
 ) -> Result<ExitCode> {
     let cfg = load_or_default_config(config_path)?;
-    println!("Opening browser at https://www.tiktok.com/login ...");
+    println!("Opening browser at https://www.tiktok.com ...");
     println!(
         "Sign in manually (complete any 2FA / verification). Window closes automatically once logged in."
     );
@@ -1510,7 +1648,16 @@ async fn cmd_login(
     .await?;
 
     let login_res: Result<(bool, Option<String>)> = async {
-        browser.navigate("https://www.tiktok.com/login").await?;
+        // An old session cookie proves nothing (it may be dead or stuck behind a CAPTCHA), so open
+        // the inbox and wait until it loads or a new sign-in replaces the cookie.
+        let old_session = browser.tiktok_session().await.unwrap_or(None);
+        browser
+            .navigate(if old_session.is_some() {
+                "https://www.tiktok.com/messages?lang=en"
+            } else {
+                "https://www.tiktok.com/login"
+            })
+            .await?;
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut logged_in = false;
         while Instant::now() < deadline {
@@ -1522,7 +1669,11 @@ async fn cmd_login(
                     return Ok((false, None));
                 }
                 _ = sleep(Duration::from_millis(800)) => {
-                    if browser.has_tiktok_session().await.unwrap_or(false) {
+                    let session = browser.tiktok_session().await.unwrap_or(None);
+                    if session.is_some()
+                        && (session != old_session
+                            || tiktok::inbox_is_open(&mut browser).await.unwrap_or(false))
+                    {
                         sleep(Duration::from_millis(1200)).await;
                         logged_in = true;
                         break;
@@ -1554,15 +1705,17 @@ async fn cmd_login(
         } else {
             println!("Login detected! Session saved to {}", profile_dir.display());
         }
-        match load_state(state_path) {
-            Ok(mut state) => {
-                let mut log = Logger::new(None);
-                sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
-            }
-            Err(err) => {
-                eprintln!(
-                    "[SCHEDULE] Skipped schedule sync because state.json could not be read: {err:#}"
-                );
+        if !cfg.targets.is_empty() {
+            match load_state(state_path) {
+                Ok(mut state) => {
+                    let mut log = Logger::new(None);
+                    sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[SCHEDULE] Skipped schedule sync because state.json could not be read: {err:#}"
+                    );
+                }
             }
         }
         Ok(ExitCode::SUCCESS)
@@ -1589,19 +1742,37 @@ fn sync_schedule_if_needed(
             }
         });
         if let Some(prev_name) = target_to_remove {
+            let self_unload = schedule::running_as_scheduled_task_for(&prev_name);
+            if self_unload {
+                // On macOS, unloading our own LaunchAgent terminates this process, so clear state
+                // and write the log entry before calling launchctl bootout.
+                log.info(&format!(
+                    "[SCHEDULE] Removing disabled {} task '{prev_name}'.",
+                    schedule::platform_scheduler_name()
+                ));
+                state.schedule_signature = None;
+                state.installed_task_name = None;
+                let _ = save_state(state_path, state);
+            }
             match schedule::remove_task_by_name(&prev_name) {
                 Ok(removed) => {
-                    if removed {
+                    if removed && !self_unload {
                         log.info(&format!(
                             "[SCHEDULE] Removed disabled {} task '{prev_name}'.",
                             schedule::platform_scheduler_name()
                         ));
                     }
-                    state.schedule_signature = None;
-                    state.installed_task_name = None;
-                    let _ = save_state(state_path, state);
+                    if !self_unload {
+                        state.schedule_signature = None;
+                        state.installed_task_name = None;
+                        let _ = save_state(state_path, state);
+                    }
                 }
                 Err(err) => {
+                    if self_unload {
+                        state.installed_task_name = Some(prev_name.clone());
+                        let _ = save_state(state_path, state);
+                    }
                     // Keep installed_task_name intact so future runs retry removal
                     log.error(&format!(
                         "[SCHEDULE] Failed removing disabled task '{prev_name}': {err:#}"
@@ -1620,6 +1791,19 @@ fn sync_schedule_if_needed(
         .signature(&exe, base_dir, cfg.behavior.run_timeout_secs);
 
     if state.schedule_signature.as_deref() == Some(expected_sig.as_str()) {
+        return;
+    }
+
+    let active_task = state
+        .installed_task_name
+        .as_deref()
+        .unwrap_or(&cfg.schedule.task_name);
+    if schedule::running_as_scheduled_task_for(&cfg.schedule.task_name)
+        || schedule::running_as_scheduled_task_for(active_task)
+    {
+        log.info(
+            "[SCHEDULE] Settings changed. Run `tiktok-streak schedule install` once to apply them to the scheduled task.",
+        );
         return;
     }
 
@@ -1650,6 +1834,153 @@ fn sync_schedule_if_needed(
             ));
         }
     }
+}
+
+/// Keeps `state.json` truthful about sends while a run is going on. A send goes on record as
+/// unconfirmed before it is clicked, so a crash, timeout or failed check can't lead to a duplicate.
+struct SendLedger<'a> {
+    state: &'a mut State,
+    path: &'a Path,
+    /// Records as they were before this run, put back when TikTok says a message was not sent.
+    before: BTreeMap<String, Option<SentRecord>>,
+    /// Sends clicked in this run without a result yet, as state key -> (label, click_time).
+    clicked: BTreeMap<String, (String, String)>,
+}
+
+impl<'a> SendLedger<'a> {
+    fn new(state: &'a mut State, path: &'a Path) -> Self {
+        Self {
+            state,
+            path,
+            before: BTreeMap::new(),
+            clicked: BTreeMap::new(),
+        }
+    }
+
+    /// The send button is about to be clicked. On an error it must not be, and all in-memory
+    /// mutations are rolled back so callers never treat an unclicked target as unconfirmed.
+    fn sending(&mut self, target: &Target, message: &str, anchors: Vec<String>) -> Result<()> {
+        let key = target.state_key();
+        let (date, time) = local_now_parts();
+        // A `--force` resend must not make a target due again that already got today's message
+        if let Some(rec) = self.state.sent.get(&key)
+            && rec.confirmed
+            && rec.date == date
+        {
+            self.clicked.insert(key, (target.label.clone(), time));
+            return Ok(());
+        }
+        let had_before = self.before.contains_key(&key);
+        let prev = self.state.sent.insert(
+            key.clone(),
+            SentRecord {
+                label: target.label.clone(),
+                date: date.clone(),
+                time: time.clone(),
+                message: message.to_string(),
+                confirmed: false,
+                anchors,
+            },
+        );
+        // If replacing a same-day unconfirmed record from an earlier run, `recheckSent` already
+        // proved that earlier send was absent; don't resurrect it if this send is rejected.
+        let restore_on_not_sent = match &prev {
+            Some(r) if !r.confirmed && r.date == date => None,
+            _ => prev.clone(),
+        };
+        if !had_before {
+            self.before.insert(key.clone(), restore_on_not_sent);
+        }
+        if let Err(err) = save_state(self.path, self.state).context("Stopped before sending") {
+            match prev {
+                Some(p) => {
+                    self.state.sent.insert(key.clone(), p);
+                }
+                None => {
+                    self.state.sent.remove(&key);
+                }
+            }
+            if !had_before {
+                self.before.remove(&key);
+            }
+            return Err(err);
+        }
+        self.clicked.insert(key, (target.label.clone(), time));
+        Ok(())
+    }
+
+    /// The message was seen in the chat. Pass `flush = false` inside a batch result loop and call
+    /// `flush()` once afterwards to avoid redundant fsyncs.
+    fn confirmed(&mut self, target: &Target, message: &str, flush: bool) -> Result<()> {
+        let key = target.state_key();
+        let click_time = self.clicked.remove(&key).map(|(_, t)| t);
+        if let Some(rec) = self.state.sent.get_mut(&key) {
+            if rec.confirmed {
+                // `--force` resend of a target already confirmed today: refresh click time & message.
+                // Keep rec.date from the click day so confirming past midnight never skips tomorrow.
+                if let Some(t) = click_time {
+                    rec.time = t;
+                }
+                rec.message = message.to_string();
+            } else {
+                rec.confirmed = true;
+            }
+            rec.anchors.clear();
+        }
+        if flush {
+            save_state(self.path, self.state)?;
+        }
+        Ok(())
+    }
+
+    /// Sends of this run that are still not confirmed.
+    fn unconfirmed(&self) -> Vec<&str> {
+        self.clicked.values().map(|(l, _)| l.as_str()).collect()
+    }
+
+    /// Whether this specific target was sent in this run and is still unconfirmed.
+    fn is_unconfirmed(&self, target: &Target) -> bool {
+        self.clicked.contains_key(&target.state_key())
+    }
+
+    /// The message certainly did not go out, so the target is due again.
+    fn not_sent(&mut self, target: &Target, flush: bool) -> Result<()> {
+        let key = target.state_key();
+        self.clicked.remove(&key);
+        match self.before.remove(&key) {
+            Some(Some(prev)) => {
+                self.state.sent.insert(key, prev);
+            }
+            Some(None) => {
+                self.state.sent.remove(&key);
+            }
+            None => return Ok(()),
+        }
+        if flush {
+            save_state(self.path, self.state)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        save_state(self.path, self.state)
+    }
+}
+
+/// What to look for in the chat before sending, when an earlier run today sent without confirmation.
+fn recheck_for(state: &State, target: &Target, today: &str) -> Option<tiktok::Recheck> {
+    state
+        .sent
+        .get(&target.state_key())
+        .filter(|r| r.date == today && !r.confirmed)
+        .map(|r| tiktok::Recheck {
+            message: r.message.clone(),
+            anchors: r.anchors.clone(),
+        })
+}
+
+fn unconfirmed_note(reason: &str) -> String {
+    format!("may have been sent, not confirmed: {reason}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1693,14 +2024,15 @@ async fn execute_run(
             continue;
         }
         let key = t.state_key();
-        if !force && state.sent.get(&key).map(|r| r.date.as_str()) == Some(run_date.as_str()) {
-            skipped_sent += 1;
-            log.info(&format!(
-                "[SKIP] {} (already sent today at {})",
-                t.label, state.sent[&key].time
-            ));
-        } else {
-            due.push(t.clone());
+        match state.sent.get(&key) {
+            Some(r) if !force && r.confirmed && r.date == run_date => {
+                skipped_sent += 1;
+                log.info(&format!(
+                    "[SKIP] {} (already sent today at {})",
+                    t.label, r.time
+                ));
+            }
+            _ => due.push(t.clone()),
         }
     }
 
@@ -1717,6 +2049,9 @@ async fn execute_run(
         log.error("No matching enabled targets in config.toml");
         return Ok(ExitCode::FAILURE);
     }
+
+    // Without a writable state.json a retry would send everything again, so find out before sending
+    save_state(state_path, state)?;
 
     let t_chrome = Instant::now();
     let mut browser = BrowserSession::launch(
@@ -1752,6 +2087,17 @@ async fn execute_run(
         let mut failures: Vec<(String, String)> = Vec::new();
         let mut fallback_indices: Vec<(usize, String)> = Vec::new();
 
+        let rechecks: Vec<Option<tiktok::Recheck>> = due
+            .iter()
+            .map(|t| {
+                if force {
+                    None
+                } else {
+                    recheck_for(state, t, &run_date)
+                }
+            })
+            .collect();
+        let mut ledger = SendLedger::new(state, state_path);
         let mut specs: Vec<tiktok::BatchTargetSpec> = Vec::with_capacity(due.len());
         let mut messages: Vec<String> = Vec::with_capacity(due.len());
         for (idx, t) in due.iter().enumerate() {
@@ -1761,6 +2107,7 @@ async fn execute_run(
                     idx,
                     cid: cid.to_string(),
                     message: msg.clone(),
+                    recheck: rechecks[idx].clone(),
                 });
             } else {
                 fallback_indices.push((idx, msg.clone()));
@@ -1811,15 +2158,37 @@ async fn execute_run(
                 cfg.behavior.settle_ms,
                 cfg.behavior.verify_delivery,
                 cfg.behavior.max_retries,
-                cfg.behavior.run_timeout_secs,
+                Duration::from_secs(cfg.behavior.run_timeout_secs)
+                    .saturating_sub(t_total.elapsed()),
+                &mut |idx, anchors| {
+                    if let (Some(target), Some(msg)) = (due.get(idx), messages.get(idx)) {
+                        ledger.sending(target, msg, anchors)?;
+                    }
+                    Ok(())
+                },
             )
-            .await?;
+            .await;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let pending = ledger.unconfirmed();
+                    if pending.is_empty() {
+                        return Err(err);
+                    }
+                    let list = pending.join(", ");
+                    return Err(err.context(format!(
+                        "Stopped half way. These may have been sent and get checked before the next send: {list}"
+                    )));
+                }
+            };
+            auth_aborted = batch.auth_blocked;
 
             dispatch_total_ms = batch.dispatch_total_ms;
             settle_total_ms = batch.settle_ms;
             verify_total_ms = batch.verify_total_ms;
 
             let mut seen_spec_indices = std::collections::HashSet::with_capacity(specs.len());
+            let mut batch_state_dirty = false;
             for item in batch.results {
                 let Some(target) = due.get(item.idx) else {
                     return Err(anyhow!(
@@ -1837,7 +2206,12 @@ async fn execute_run(
                 match item.status.as_str() {
                     "ok" => {
                         sent_ok += 1;
-                        if verbose {
+                        if !ledger.is_unconfirmed(target) {
+                            log.info(&format!(
+                                "  [OK] Earlier message did arrive -> {}",
+                                target.label
+                            ));
+                        } else if verbose {
                             log.info(&format!(
                                 "  [OK] {} ({}) [dispatch={}ms, verify={}ms]",
                                 target.label, item.header, item.dispatch_ms, item.verify_ms
@@ -1845,16 +2219,13 @@ async fn execute_run(
                         } else {
                             log.info(&format!("  [OK] Sent \"{msg}\" -> {}", target.label));
                         }
-                        let (d, tm) = local_now_parts();
-                        state.sent.insert(
-                            target.state_key(),
-                            SentRecord {
-                                label: target.label.clone(),
-                                date: d,
-                                time: tm,
-                                message: msg.clone(),
-                            },
-                        );
+                        ledger.confirmed(target, msg, false)?;
+                        batch_state_dirty = true;
+                    }
+                    "unconfirmed" => {
+                        let err = unconfirmed_note(&item.error);
+                        log.error(&format!("  [CHECK] {}: {err}", target.label));
+                        failures.push((target.label.clone(), err));
                     }
                     "not_in_sidebar" => {
                         if target.user_id.is_some() {
@@ -1871,6 +2242,8 @@ async fn execute_run(
                         failures.push((target.label.clone(), item.error));
                     }
                     _ => {
+                        ledger.not_sent(target, false)?;
+                        batch_state_dirty = true;
                         let err = if item.error.is_empty() {
                             "Send failed".to_string()
                         } else {
@@ -1881,6 +2254,9 @@ async fn execute_run(
                     }
                 }
             }
+            if batch_state_dirty {
+                ledger.flush()?;
+            }
 
             for spec in &specs {
                 if !seen_spec_indices.contains(&spec.idx) {
@@ -1889,10 +2265,6 @@ async fn execute_run(
                     log.error(&format!("  [FAIL] {}: {err}", target.label));
                     failures.push((target.label.clone(), err));
                 }
-            }
-
-            if sent_ok > 0 {
-                save_state(state_path, state)?;
             }
         }
 
@@ -1911,37 +2283,44 @@ async fn execute_run(
                     &mut browser,
                     target,
                     msg,
+                    rechecks[*idx].as_ref(),
                     cfg.behavior.settle_ms,
                     cfg.behavior.verify_delivery,
                     cfg.behavior.max_retries,
                     verbose,
+                    &mut |anchors| ledger.sending(target, msg, anchors),
                 )
                 .await
                 {
                     Ok((d_out, Some(v_out))) if d_out.submitted && v_out.verified => {
                         sent_ok += 1;
-                        log.info(&format!(
-                            "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
-                            target.label
-                        ));
-                        let (d, tm) = local_now_parts();
-                        state.sent.insert(
-                            target.state_key(),
-                            SentRecord {
-                                label: target.label.clone(),
-                                date: d,
-                                time: tm,
-                                message: msg.clone(),
-                            },
-                        );
-                        save_state(state_path, state)?;
+                        if ledger.is_unconfirmed(target) {
+                            log.info(&format!(
+                                "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
+                                target.label
+                            ));
+                        } else {
+                            log.info(&format!(
+                                "  [OK] Earlier message did arrive -> {}",
+                                target.label
+                            ));
+                        }
+                        ledger.confirmed(target, msg, true)?;
                     }
                     Ok((d_out, v_opt)) => {
-                        let err = v_opt
+                        let unconfirmed =
+                            d_out.submitted && v_opt.as_ref().is_some_and(|v| !v.rejected);
+                        let mut err = v_opt
                             .and_then(|v| v.error)
                             .or(d_out.error)
                             .unwrap_or_else(|| "Fallback send failed".into());
-                        log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        if unconfirmed {
+                            err = unconfirmed_note(&err);
+                            log.error(&format!("  [CHECK] {}: {err}", target.label));
+                        } else {
+                            ledger.not_sent(target, true)?;
+                            log.error(&format!("  [FAIL] {}: {err}", target.label));
+                        }
                         failures.push((target.label.clone(), err));
                         if d_out.auth_required {
                             for (rem_idx, _) in &fallback_indices[pos + 1..] {
@@ -1954,7 +2333,10 @@ async fn execute_run(
                         }
                     }
                     Err(err) => {
-                        let msg_err = format!("{err:#}");
+                        let mut msg_err = format!("{err:#}");
+                        if ledger.is_unconfirmed(target) {
+                            msg_err = unconfirmed_note(&msg_err);
+                        }
                         log.error(&format!("  [FAIL] {}: {msg_err}", target.label));
                         failures.push((target.label.clone(), msg_err));
                     }
@@ -2299,5 +2681,123 @@ mod tests {
         assert!(new_contents.contains("after rotation"));
         drop(logger);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_records_sends_before_they_are_confirmed_and_forgets_failed_ones() {
+        let dir = std::env::temp_dir().join(format!("ts_ledger_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let targets = sample_targets();
+        let (sent, rejected, pending) = (&targets[0], &targets[1], &targets[3]);
+        let today = local_snapshot().date;
+
+        let mut state = State::default();
+        let mut ledger = SendLedger::new(&mut state, &path);
+        for t in [sent, rejected, pending] {
+            ledger
+                .sending(t, "🔥", vec!["dom:7000000000000000001".into()])
+                .unwrap();
+        }
+        // On disk before any result is known, so a crash right here can't cause a second message
+        let on_disk = load_state(&path).unwrap();
+        assert_eq!(on_disk.sent.len(), 3);
+        assert!(on_disk.sent.values().all(|r| !r.confirmed));
+
+        ledger.confirmed(sent, "🔥", true).unwrap();
+        ledger.not_sent(rejected, true).unwrap();
+        assert_eq!(ledger.unconfirmed(), ["Duplicate"]);
+        assert!(ledger.is_unconfirmed(pending));
+        // A different target sharing the same label is not reported as unconfirmed
+        let mut same_label_other = pending.clone();
+        same_label_other.conversation_id = Some("0:1:999:999".into());
+        assert!(!ledger.is_unconfirmed(&same_label_other));
+
+        let state = load_state(&path).unwrap();
+        assert!(state.sent[&sent.state_key()].confirmed);
+        assert!(!state.sent.contains_key(&rejected.state_key()));
+        assert!(recheck_for(&state, sent, &today).is_none());
+        let recheck = recheck_for(&state, pending, &today).unwrap();
+        assert_eq!(recheck.anchors, ["dom:7000000000000000001"]);
+        // Yesterday's leftovers don't matter any more
+        assert!(recheck_for(&state, pending, "2000-01-01").is_none());
+
+        // Replacing a disproven same-day unconfirmed record then failing must not resurrect it
+        let mut state2 = state;
+        let mut ledger2 = SendLedger::new(&mut state2, &path);
+        ledger2.sending(pending, "🔥", vec![]).unwrap();
+        ledger2.not_sent(pending, true).unwrap();
+        assert!(!ledger2.state.sent.contains_key(&pending.state_key()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_resend_brings_back_the_earlier_record() {
+        let dir = std::env::temp_dir().join(format!("ts_ledger_prev_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let target = &sample_targets()[0];
+        // A state.json written by an older version has no `confirmed` field and counts as confirmed
+        let old = r#"{"sent":{"cid:0:1:1:111":{"label":"Sunny","date":"2026-01-01","time":"00:00:01","message":"hi"}}}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut state = load_state(&path).unwrap();
+        assert!(state.sent["cid:0:1:1:111"].confirmed);
+
+        let mut ledger = SendLedger::new(&mut state, &path);
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.not_sent(target, true).unwrap();
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].date, "2026-01-01");
+
+        // An unconfirmed `--force` resend leaves today's confirmed record alone; confirming updates it
+        ledger.sending(target, "🔥", vec![]).unwrap();
+        ledger.confirmed(target, "🔥", true).unwrap();
+        ledger.sending(target, "again", vec![]).unwrap();
+        assert!(ledger.is_unconfirmed(target));
+        assert!(ledger.state.sent["cid:0:1:1:111"].confirmed);
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "🔥");
+        ledger.confirmed(target, "again", true).unwrap();
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "again");
+
+        // Failed save_state rolls back all in-memory ledger mutations (not clicked, not in state.sent)
+        let other = &sample_targets()[1];
+        let mut ledger = SendLedger::new(&mut state, Path::new("/no/such/dir/state.json"));
+        assert!(ledger.sending(other, "🔥", vec![]).is_err());
+        assert!(!ledger.is_unconfirmed(other));
+        assert!(ledger.unconfirmed().is_empty());
+        assert!(!ledger.state.sent.contains_key(&other.state_key()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_negative_priority_and_scheduled_runs() {
+        let add = Cli::try_parse_from(["tiktok-streak", "add", "@friend", "--priority", "-1"]);
+        assert!(matches!(
+            add.unwrap().command,
+            Commands::Add {
+                priority: Some(-1),
+                ..
+            }
+        ));
+        let run = Cli::try_parse_from([
+            "tiktok-streak",
+            "--dir",
+            "x",
+            "run",
+            "--retry",
+            "--log-file",
+            "l",
+        ]);
+        assert!(matches!(
+            run.unwrap().command,
+            Commands::Run { retry: true, .. }
+        ));
+        // `--retry` conflicts with interactive/manual override flags
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--headed"]).is_err());
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--only", "a"]).is_err());
+        assert!(
+            Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--message", "hi"]).is_err()
+        );
     }
 }

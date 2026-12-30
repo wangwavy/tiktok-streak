@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{Datelike, Local, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -261,7 +261,7 @@ impl ScheduleConfig {
 
     pub fn signature(&self, exe_path: &Path, base_dir: &Path, run_timeout_secs: u64) -> String {
         format!(
-            "v5|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "v6|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.task_name,
             self.time,
             self.run_on_boot,
@@ -319,6 +319,9 @@ pub struct Target {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+fn is_true(v: &bool) -> bool {
+    *v
 }
 fn is_zero(v: &i32) -> bool {
     *v == 0
@@ -818,6 +821,12 @@ pub struct SentRecord {
     pub date: String,
     pub time: String,
     pub message: String,
+    /// `false` while a message was sent but its delivery is not confirmed yet.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub confirmed: bool,
+    /// IDs of the last messages in the chat right before an unconfirmed send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -914,6 +923,11 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     atomic_write(path, content.as_bytes())
 }
 
+/// Saves a config the user edited by hand exactly as written, with their comments.
+pub fn save_config_text(path: &Path, text: &[u8]) -> Result<()> {
+    atomic_write(path, text)
+}
+
 pub fn load_state(path: &Path) -> Result<State> {
     if !path.exists() {
         return Ok(State::default());
@@ -940,7 +954,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp)
+        // A killed run with the same process ID may have left this file behind
+        let _ = fs::remove_file(&tmp);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -1073,6 +1097,17 @@ mod tests {
         assert!(validate_webhook_url("http://example.com/hook").is_err());
         assert!(validate_webhook_url("file:///etc/passwd").is_err());
 
+        assert_eq!(
+            redact_webhook_url("https://discord.com/api/webhooks/123/supersecret"),
+            "https://discord.com/***"
+        );
+        assert_eq!(
+            redact_webhook_url("https://user:pass@hooks.example.com/v1/secret"),
+            "https://hooks.example.com/***"
+        );
+        assert_eq!(redact_webhook_url(""), "(none)");
+        assert_eq!(redact_webhook_url("not-a-url"), "(configured)");
+
         assert!(is_discord_webhook(
             "https://discord.com/api/webhooks/123/tok"
         ));
@@ -1140,6 +1175,22 @@ mod tests {
         assert_eq!(reloaded.schedule, cfg.schedule);
         assert_eq!(reloaded.behavior, cfg.behavior);
         assert_eq!(reloaded.targets.len(), cfg.targets.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_temp_file_of_a_killed_run_does_not_block_saving() {
+        let dir = std::env::temp_dir().join(format!("tts_tmp_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        // Process IDs get reused, always so in a container
+        let next = TMP_COUNTER.load(Ordering::Relaxed);
+        for seq in next..next + 50 {
+            let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+            fs::write(tmp, "{").unwrap();
+        }
+        save_state(&path, &State::default()).unwrap();
+        assert!(load_state(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }
