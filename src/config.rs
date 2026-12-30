@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{Datelike, Local, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -949,7 +949,15 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
             .with_context(|| format!("Failed creating temp file {}", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -1081,6 +1089,17 @@ mod tests {
         assert!(validate_webhook_url("http://[::1]:8080/hook").is_ok());
         assert!(validate_webhook_url("http://example.com/hook").is_err());
         assert!(validate_webhook_url("file:///etc/passwd").is_err());
+
+        assert_eq!(
+            redact_webhook_url("https://discord.com/api/webhooks/123/supersecret"),
+            "https://discord.com/***"
+        );
+        assert_eq!(
+            redact_webhook_url("https://user:pass@hooks.example.com/v1/secret"),
+            "https://hooks.example.com/***"
+        );
+        assert_eq!(redact_webhook_url(""), "(none)");
+        assert_eq!(redact_webhook_url("not-a-url"), "(configured)");
 
         assert!(is_discord_webhook(
             "https://discord.com/api/webhooks/123/tok"

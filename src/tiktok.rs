@@ -296,7 +296,7 @@ const waitUntil = (root, predicate, timeoutMs) => new Promise((resolve) => {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden']
+        attributeFilter: ['disabled', 'aria-disabled', 'class', 'style', 'hidden', 'contenteditable', 'aria-selected', 'data-e2e', 'data-conversation-id', 'data-message-id']
     });
 });
 
@@ -330,9 +330,10 @@ const getItemKey = (el) => {
         for (let d = 0; d < 14 && cur; d++) {
             const p = cur.memoizedProps;
             if (p && typeof p === 'object') {
-                const pid = p.clientId || p.serverId || p.messageId || p.msgId;
-                if (typeof pid === 'string' && pid.length > 0) return `rk:${pid}`;
-                if (typeof pid === 'number' && Number.isFinite(pid)) return `rk:${pid}`;
+                for (const pid of [p.clientId, p.serverId, p.messageId, p.msgId]) {
+                    if (typeof pid === 'string' && pid.length > 0) return `rk:${pid}`;
+                    if (typeof pid === 'number' && Number.isFinite(pid)) return `rk:${pid}`;
+                }
             }
             // Higher up, a plain key may belong to a container that all messages share
             if (d < 6 && !fallbackKey && cur.key !== null && cur.key !== undefined && String(cur.key).length > 0) {
@@ -360,20 +361,31 @@ const isKeyUniqueIn = (items, key) => {
 const readBaseline = () => {
     const list = findMsgList();
     const items = list ? [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')] : [];
+    const first = items.length > 0 ? items[0] : null;
     const last = items.length > 0 ? items[items.length - 1] : null;
+    // Single O(N) pass to compute per-key frequencies instead of repeated linear scans.
+    const counts = new Map();
+    const itemKeys = items.map((item) => {
+        const k = getItemKey(item);
+        if (k) counts.set(k, (counts.get(k) || 0) + 1);
+        return k;
+    });
     // Unbroken up to the newest message. With a gap at the end, yesterday's message would sit after
     // the last known one and look like today's.
     const lastKeys = [];
-    for (const item of items.slice(-3).reverse()) {
-        const k = getItemKey(item);
-        if (!isKeyUniqueIn(items, k)) break;
+    for (let i = itemKeys.length - 1; i >= Math.max(0, itemKeys.length - 3); i--) {
+        const k = itemKeys[i];
+        if (!k || counts.get(k) !== 1) break;
         lastKeys.unshift(k);
     }
     const lastKey = lastKeys.length > 0 ? lastKeys[lastKeys.length - 1] : '';
+    const firstKey = itemKeys.length > 0 && itemKeys[0] && counts.get(itemKeys[0]) === 1 ? itemKeys[0] : '';
     return {
         count: items.length,
         lastKey,
         lastKeys,
+        firstKey,
+        firstSig: first ? norm(first.textContent).slice(0, 80) : '',
         sig: last ? norm(last.textContent).slice(0, 80) : ''
     };
 };
@@ -397,7 +409,13 @@ const getNewItemsSince = (list, baseline) => {
         }
     }
     if (items.length > baseline.count) {
-        return items.slice(baseline.count);
+        // Guard against lazy-loaded older history prepended at index 0 shifting old items past baseline.count.
+        const headSame = baseline.firstKey
+            ? getItemKey(items[0]) === baseline.firstKey
+            : (!baseline.firstSig || norm(items[0].textContent).slice(0, 80) === baseline.firstSig);
+        if (headSame) {
+            return items.slice(baseline.count);
+        }
     }
     const lastSig = norm(items[items.length - 1].textContent).slice(0, 80);
     if (baseline.sig && lastSig !== baseline.sig) {
@@ -443,11 +461,15 @@ const recheckSent = async (recheck) => {
         return at >= 0 ? items.slice(at + 1) : null;
     };
     const matches = () => (itemsAfterAnchor() || []).filter(el => readItemText(el, multiline).includes(snippet));
-    await waitUntil(document.body, () => matches().length > 0, 3000);
+    // Wait up to 3s for history (including the anchor) to hydrate, then a short grace for any trailing bubble.
+    await waitUntil(document.body, () => itemsAfterAnchor() !== null, 3000);
     if (!itemsAfterAnchor()) return 'unknown';
-    const found = matches().filter(el => !hasFailIcon(el));
+    await waitUntil(document.body, () => matches().length > 0, 300);
+    const list = findMsgList();
+    if (!list || !itemsAfterAnchor()) return 'unknown';
+    const found = matches().filter(el => !isRejectedItem(el, list));
     if (found.length === 0) return 'absent';
-    return found.some(el => isOwnMessage(el, findMsgList(), snippet, multiline)) ? 'sent' : 'unknown';
+    return found.some(el => isOwnMessage(el, list, snippet, multiline)) ? 'sent' : 'unknown';
 };
 
 const isRedCssColor = (val) => {
@@ -485,6 +507,14 @@ const hasFailIcon = (container) => {
     return false;
 };
 
+const isRejectedItem = (el, list) => {
+    if (!el) return false;
+    if (hasFailIcon(el)) return true;
+    // Check immediate single-message wrapper only (never a multi-message group container)
+    const parent = el.parentElement;
+    return !!(parent && parent !== list && parent.querySelectorAll('[data-e2e="dm-new-chat-item"]').length === 1 && hasFailIcon(parent));
+};
+
 const verifyCurrentChat = (message, baseline, sentKey) => {
     if (checkPrivacyBlock()) {
         return { ok: false, terminal: true, error: 'Message blocked by TikTok privacy settings' };
@@ -510,7 +540,7 @@ const verifyCurrentChat = (message, baseline, sentKey) => {
     if (!matched) {
         const newer = getNewItemsSince(list, baseline);
         for (let i = newer.length - 1; i >= 0; i--) {
-            if (snippet && readItemText(newer[i], multiline).includes(snippet)) {
+            if (snippet && readItemText(newer[i], multiline).includes(snippet) && isOwnMessage(newer[i], list, snippet, multiline)) {
                 matched = newer[i];
                 break;
             }
@@ -523,12 +553,7 @@ const verifyCurrentChat = (message, baseline, sentKey) => {
             error: `No new matching message appeared in chat history after send (items=${items.length}, base=${baseline.count})`
         };
     }
-    if (hasFailIcon(matched)) {
-        return { ok: false, terminal: true, error: 'TikTok rejected the message (red failure icon shown)' };
-    }
-    // Check immediate single-message wrapper only (never a multi-message group container)
-    const parent = matched.parentElement;
-    if (parent && parent !== list && parent.querySelectorAll('[data-e2e="dm-new-chat-item"]').length === 1 && hasFailIcon(parent)) {
+    if (isRejectedItem(matched, list)) {
         return { ok: false, terminal: true, error: 'TikTok rejected the message (red failure icon shown)' };
     }
     return { ok: true, terminal: true, error: '' };
@@ -554,7 +579,7 @@ const pasteAndSubmit = async (message, onSending) => {
         return { ok: false, terminal: false, error: 'Message input not found' };
     }
     // An empty list is usually history that is still loading, and a baseline needs that history
-    await waitUntil(document.body, () => readBaseline().count > 0, 3000);
+    await waitUntil(document.body, () => !!findMsgList()?.querySelector('[data-e2e="dm-new-chat-item"]'), 3000);
     const baseline = readBaseline();
     const expectedNorm = norm(message);
 
@@ -646,7 +671,8 @@ const pasteAndSubmit = async (message, onSending) => {
         return !ed || !input.isConnected || readEditorText(ed, false).length === 0;
     }, 3500);
     if (!cleared) {
-        return { ok: false, terminal: false, error: 'Message stayed in input box (did not submit)', baseline };
+        // Send was already clicked; never auto-click again in this run to prevent double-sends.
+        return { ok: false, terminal: true, error: 'Message stayed in input box (did not submit)', baseline };
     }
 
     // Quickly capture the newly appended optimistic bubble's unique key (typically <16ms; cap at 250ms)
@@ -658,7 +684,7 @@ const pasteAndSubmit = async (message, onSending) => {
         sentKey = (await waitUntil(list, () => {
             const newer = getNewItemsSince(list, baseline);
             for (let i = newer.length - 1; i >= 0; i--) {
-                if (snippet && readItemText(newer[i], multiline).includes(snippet)) {
+                if (snippet && readItemText(newer[i], multiline).includes(snippet) && isOwnMessage(newer[i], list, snippet, multiline)) {
                     const k = getItemKey(newer[i]);
                     if (k && !baseKeySet.has(k)) {
                         const allItems = [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')];
@@ -797,20 +823,27 @@ pub async fn run_sidebar_batch(
     let verify_flag = if verify_delivery { "true" } else { "false" };
     let unknown_json = serde_json::to_string(EARLIER_SEND_UNKNOWN)?;
 
-    // Size the batch timeout from config bounds and keep a 10s safety margin below what is left of
-    // run_timeout_secs after browser launch and inbox load.
-    let estimated_secs = 25
-        + (settle_ms / 1000)
-        + (specs.len() as u64) * (4 + (pacing_ms / 1000) + (max_retries as u64) * 3);
-    let max_allowed = time_left.as_secs().saturating_sub(10).max(20);
+    // Size the batch timeout from config bounds and stay strictly within `time_left` so JS
+    // deadlines always finish cleanly before the outer `tokio::time::timeout` drops the browser.
+    let pacing_secs = pacing_ms.div_ceil(1000);
+    let settle_secs = settle_ms.div_ceil(1000);
+    let estimated_secs =
+        25 + settle_secs + (specs.len() as u64) * (4 + pacing_secs + (max_retries as u64) * 3);
+    let remaining_secs = time_left.as_secs().max(1);
+    let max_allowed = if remaining_secs > 15 {
+        remaining_secs.saturating_sub(10)
+    } else {
+        remaining_secs.saturating_sub(3).max(5).min(remaining_secs)
+    };
     let cdp_timeout_secs = estimated_secs.min(max_allowed);
     let verify_reserve_secs = if verify_delivery {
-        ((specs.len() as u64) * 2 + (settle_ms / 1000) + 4).clamp(12, 25)
+        ((specs.len() as u64) * 2 + settle_secs + 4).clamp(12, 25)
     } else {
-        (settle_ms / 1000) + 5
-    };
-    let verify_deadline_ms = cdp_timeout_secs.saturating_sub(3).max(15) * 1000;
-    let dispatch_deadline_ms = cdp_timeout_secs.saturating_sub(verify_reserve_secs).max(12) * 1000;
+        settle_secs + 5
+    }
+    .min(cdp_timeout_secs.saturating_sub(4));
+    let verify_deadline_ms = cdp_timeout_secs.saturating_sub(3).max(2) * 1000;
+    let dispatch_deadline_ms = cdp_timeout_secs.saturating_sub(verify_reserve_secs).max(2) * 1000;
 
     let js = format!(
         r#"(() => {{
@@ -960,13 +993,19 @@ pub async fn run_sidebar_batch(
                 const preloadedOther = !!preloadUid && !cid.split(':').includes(preloadUid);
                 const paneChanged = () =>
                     readHeader() !== prevHeader || !!(prevLastNode && !prevLastNode.isConnected);
+                // Only the top row (when not preloaded for another target) can legitimately be
+                // auto-opened by TikTok. Non-first-row namesakes must strictly observe a pane change
+                // rather than accepting the previous friend's open chat on timeout.
                 const alreadyActive =
                     knownActive ||
                     (autoOpenedMatch &&
-                        ((isFirstRow && !twin && !preloadedOther) ||
-                            !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500))));
+                        isFirstRow &&
+                        !preloadedOther &&
+                        (!twin || !(await waitUntil(document.body, paneChanged, 5000))));
 
-                // Until the switch is confirmed no chat counts as open, the old one included
+                // Until the switch is confirmed no chat counts as open, the old one included.
+                // Save prevActiveCid so a timeout that never moved the pane doesn't lose track of it.
+                const prevActiveCid = currentActiveCid;
                 currentActiveCid = '';
                 const switchBudget = Math.max(400, Math.min(6000, maxWaitMs));
                 const switched = await waitUntil(document.body, () => {{
@@ -981,7 +1020,10 @@ pub async fn run_sidebar_batch(
                     return {{ header: h, blocked }};
                 }}, switchBudget);
 
-                if (!switched) return {{ found: true, header: '', blocked: '', switchFailed: true }};
+                if (!switched) {{
+                    if (!paneChanged()) currentActiveCid = prevActiveCid;
+                    return {{ found: true, header: '', blocked: '', switchFailed: true }};
+                }}
                 // Wait briefly if the newly switched chat's message list hasn't painted its items yet
                 // (0ms if already mounted; avoids racing an empty list during baseline/verify).
                 const listNow = findMsgList();
@@ -1071,7 +1113,7 @@ pub async fn run_sidebar_batch(
                     const multi = expNorm.includes('\n');
                     const snip = Array.from(expNorm).slice(0, 12).join('');
                     const hit = getNewItemsSince(list, savedBaseline).findLast(
-                        el => snip && readItemText(el, multi).includes(snip)
+                        el => snip && readItemText(el, multi).includes(snip) && isOwnMessage(el, list, snip, multi)
                     );
                     if (!hit) return false;
                     const k = getItemKey(hit);
@@ -1084,7 +1126,10 @@ pub async fn run_sidebar_batch(
                 }};
 
                 for (let attempt = 1; attempt <= maxRetries; attempt++) {{
-                    if (attempt > 1) await sleep(400);
+                    if (attempt > 1) {{
+                        if (performance.now() >= dispatchDeadline || isAuthBlocked()) break;
+                        await sleep(400);
+                    }}
                     const opened = await openByCid(spec.cid);
                     if (!opened.found) {{
                         notInSidebar = true;
@@ -1119,9 +1164,11 @@ pub async fn run_sidebar_batch(
                         break;
                     }}
                     lastErr = sendRes.error || 'Dispatch failed';
-                    if (sendRes.terminal) break;
+                    if (sendRes.terminal || clicked) break;
                 }}
-                if (!attemptOk && clicked && !notInSidebar) alreadyArrived();
+                if (!attemptOk && clicked && !notInSidebar) {{
+                    await waitUntil(findMsgList() || document.body, () => alreadyArrived(), 400);
+                }}
 
                 const dispatchMs = Math.round(performance.now() - tItem);
                 if (notInSidebar && clicked) {{
@@ -1312,7 +1359,12 @@ pub async fn run_sidebar_batch(
                 if (!b) return {{ lost: true }};
                 if (b.acked && b.sending.length === {seen}) {{ b.acked(); b.acked = null; }}
                 if (b.sending.length <= {seen} && !b.done && !b.error) {{
-                    await new Promise((r) => {{ b.wake = r; setTimeout(r, 2000); }});
+                    await new Promise((r) => {{
+                        let timer = null;
+                        const done = () => {{ if (timer) clearTimeout(timer); b.wake = null; r(); }};
+                        b.wake = done;
+                        timer = setTimeout(done, 2000);
+                    }});
                 }}
                 return {{ sending: b.sending.slice({seen}), done: b.done, error: b.error }};
             }})()"#
@@ -1443,14 +1495,22 @@ async fn try_uid_fallback(
                         if (t.includes('verify to continue') || t.includes('drag the slider to fit the puzzle')) {{ captcha = true; break; }}
                     }}
                 }}
-                const bottomTxt = (document.querySelector('[data-e2e="dm-new-chat-bottom"], [data-e2e="message-input-area"]')?.textContent || '').toLowerCase();
-                const privacyBlocked = [
+                const privacyPhrases = [
                     'you can only send messages to friends',
                     "due to this user's privacy settings",
                     'cannot send messages to this user',
                     "you can't send messages",
                     'cannot send more messages'
-                ].some(p => bottomTxt.includes(p));
+                ];
+                const bottomTxt = (document.querySelector('[data-e2e="dm-new-chat-bottom"], [data-e2e="message-input-area"]')?.textContent || '').toLowerCase();
+                let privacyBlocked = privacyPhrases.some(p => bottomTxt.includes(p));
+                if (!privacyBlocked) {{
+                    for (const n of document.querySelectorAll('[data-e2e="dm-warning"], [data-e2e*="privacy"], [class*="Privacy"], [class*="CannotSend"]')) {{
+                        if (n.closest('[data-e2e="dm-new-chat-item"]')) continue;
+                        const txt = (n.textContent || '').toLowerCase();
+                        if (privacyPhrases.some(p => txt.includes(p))) {{ privacyBlocked = true; break; }}
+                    }}
+                }}
                 const hasEd = !!document.querySelector('[data-e2e="message-input-area"] [contenteditable="true"]');
                 const nick = document.querySelector('[data-e2e="dm-new-chat-nickname"]')?.textContent?.trim() || '';
                 const handle = document.querySelector('[data-e2e="chat-uniqueid"]')?.textContent?.trim() || '';
@@ -1534,76 +1594,138 @@ async fn try_uid_fallback(
             continue;
         }
 
-        // Read the chat first: `on_sending` has to put the send on record before it happens
-        let recheck_json = serde_json::to_string(&recheck)?;
-        let look = browser
-            .eval_json(&format!(
-                r#"(async () => {{
-                    {SHARED_DOM_HELPERS}
-                    const recheck = {recheck_json};
-                    const earlier = recheck ? await recheckSent(recheck) : 'absent';
-                    await waitUntil(document.body, () => readBaseline().count > 0, 3000);
-                    return {{ earlier, anchors: stableAnchors(readBaseline()) }};
-                }})()"#
-            ))
-            .await?;
-        let earlier = look.get("earlier").and_then(|x| x.as_str());
-        if earlier != Some("absent") {
-            let verified = earlier == Some("sent");
-            return Ok((
-                DispatchOutcome {
-                    submitted: true,
-                    error: None,
-                    auth_required: false,
-                },
-                Some(VerifyOutcome {
-                    verified,
-                    rejected: false,
-                    error: (!verified).then(|| EARLIER_SEND_UNKNOWN.into()),
-                }),
-            ));
+        // Recheck first if an earlier attempt/run left an unconfirmed send; short-circuit before sending.
+        if let Some(rc) = recheck.take() {
+            let recheck_json = serde_json::to_string(&rc)?;
+            let look = browser
+                .eval_json(&format!(
+                    r#"(async () => {{
+                        {SHARED_DOM_HELPERS}
+                        return await recheckSent({recheck_json});
+                    }})()"#
+                ))
+                .await?;
+            let earlier = look.as_str();
+            if earlier != Some("absent") {
+                let verified = earlier == Some("sent");
+                return Ok((
+                    DispatchOutcome {
+                        submitted: true,
+                        error: None,
+                        auth_required: false,
+                    },
+                    Some(VerifyOutcome {
+                        verified,
+                        rejected: false,
+                        error: (!verified).then(|| EARLIER_SEND_UNKNOWN.into()),
+                    }),
+                ));
+            }
         }
-        let anchors: Vec<String> = look
-            .get("anchors")
-            .and_then(|x| serde_json::from_value(x.clone()).ok())
-            .unwrap_or_default();
-        on_sending(anchors.clone())?;
 
+        // Mirror `run_sidebar_batch`'s pre-click barrier: record anchors right before `sendBtn.click()`
+        // inside `pasteAndSubmit`, so pre-click errors never leave bogus unconfirmed records in state.json.
         let msg_json = serde_json::to_string(message)?;
         let verify_flag = if verify_delivery { "true" } else { "false" };
-        let send_and_verify = format!(
-            r#"(async () => {{
-                {SHARED_DOM_HELPERS}
-                if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
-                    return {{ submitted: false, clicked: false, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
-                }}
-                let clicked = false;
-                const res = await pasteAndSubmit({msg_json}, () => {{ clicked = true; }});
-                if (!res.ok) return {{ submitted: false, clicked, auth_required: false, terminal: !!res.terminal, error: res.error || 'Dispatch failed', verified: false }};
-                await sleep({settle_ms});
-                if (!{verify_flag}) return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: '', verified: true }};
-                if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
-                    return {{ submitted: true, clicked: true, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
-                }}
-                const v = await waitAndVerifyCurrentChat({msg_json}, res.baseline || {{ count: 0, lastKey: '', lastKeys: [], sig: '' }}, res.sentKey || '', 1200);
-                // Once submitted, never retry-send to avoid duplicate messages
-                return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok, rejected: !v.ok && v.terminal }};
+        let start_js = format!(
+            r#"(() => {{
+                const fb = window.__tsFallback = {{ sending: null, done: null, error: null, wake: null, acked: null }};
+                const wake = () => {{ if (fb.wake) fb.wake(); }};
+                const reportSending = (anchors) => new Promise((resolve) => {{
+                    fb.acked = resolve;
+                    fb.sending = anchors;
+                    wake();
+                }});
+                (async () => {{
+                    {SHARED_DOM_HELPERS}
+                    if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
+                        return {{ submitted: false, clicked: false, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
+                    }}
+                    let clicked = false;
+                    const res = await pasteAndSubmit({msg_json}, (baseline) => {{
+                        clicked = true;
+                        return reportSending(stableAnchors(baseline));
+                    }});
+                    if (!res.ok) return {{ submitted: false, clicked, auth_required: false, terminal: !!res.terminal, error: res.error || 'Dispatch failed', verified: false }};
+                    await sleep({settle_ms});
+                    if (!{verify_flag}) return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: '', verified: true }};
+                    if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
+                        return {{ submitted: true, clicked: true, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
+                    }}
+                    const v = await waitAndVerifyCurrentChat({msg_json}, res.baseline || {{ count: 0, lastKey: '', lastKeys: [], sig: '' }}, res.sentKey || '', 1200);
+                    return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok, rejected: !v.ok && v.terminal }};
+                }})().then(
+                    (res) => {{ fb.done = res; wake(); }},
+                    (err) => {{ fb.error = String((err && err.stack) || err); wake(); }}
+                );
+                return true;
             }})()"#
         );
 
         let eval_timeout = Duration::from_millis(settle_ms.saturating_add(15_000));
-        let v = browser
-            .eval_json_with_timeout(&send_and_verify, eval_timeout)
+        let fb_deadline = Instant::now() + eval_timeout;
+        browser
+            .eval_json_with_timeout(&start_js, eval_timeout)
             .await?;
+
+        let mut recorded_anchors: Option<Vec<String>> = None;
+        let v = loop {
+            let wait = fb_deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(anyhow!("Fallback send timed out"));
+            }
+            let ack_flag = if recorded_anchors.is_some() {
+                "true"
+            } else {
+                "false"
+            };
+            let poll_fb = format!(
+                r#"(async () => {{
+                    const fb = window.__tsFallback;
+                    if (!fb) return {{ lost: true }};
+                    if ({ack_flag} && fb.acked) {{ fb.acked(); fb.acked = null; }}
+                    if ((({ack_flag}) || fb.sending === null) && !fb.done && !fb.error) {{
+                        await new Promise((r) => {{
+                            let timer = null;
+                            const done = () => {{ if (timer) clearTimeout(timer); fb.wake = null; r(); }};
+                            fb.wake = done;
+                            timer = setTimeout(done, 2000);
+                        }});
+                    }}
+                    return {{
+                        sending: {ack_flag} ? null : fb.sending,
+                        done: fb.done,
+                        error: fb.error
+                    }};
+                }})()"#
+            );
+            let prog = browser.eval_json_with_timeout(&poll_fb, wait).await?;
+            if prog.get("lost").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return Err(anyhow!("TikTok page reloaded during fallback send"));
+            }
+            if recorded_anchors.is_none()
+                && let Some(arr) = prog.get("sending").filter(|v| v.is_array())
+            {
+                let anchors: Vec<String> = serde_json::from_value(arr.clone()).unwrap_or_default();
+                on_sending(anchors.clone())?;
+                *clicked_once = true;
+                recorded_anchors = Some(anchors);
+            }
+            if let Some(err) = prog.get("error").and_then(|x| x.as_str()) {
+                return Err(anyhow!("JS evaluation error: {err}"));
+            }
+            if let Some(done) = prog.get("done").filter(|v| !v.is_null()) {
+                break done.clone();
+            }
+        };
+
         let submitted = v
             .get("submitted")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
         let clicked = v.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
         *clicked_once |= clicked;
-        // If send was clicked and this attempt still retries, recheck first even if anchors are empty
-        // (empty anchors safely return 'unknown' instead of blindly resending).
-        if clicked {
+        if let Some(anchors) = recorded_anchors.filter(|_| clicked) {
             recheck = Some(Recheck {
                 message: message.to_string(),
                 anchors,
@@ -1819,11 +1941,18 @@ mod tests {
     const BOB: &str = "0:1:100:202";
     const CARA: &str = "0:1:100:203";
 
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct Mock {
         browser: BrowserSession,
         /// `(cid, uid)` of the chat that was opened by URL before the batch
         preload: Option<(&'static str, &'static str)>,
-        dir: std::path::PathBuf,
+        _dir: TempDirGuard,
     }
 
     impl Mock {
@@ -1873,7 +2002,7 @@ mod tests {
             Some(Self {
                 browser,
                 preload: None,
-                dir,
+                _dir: TempDirGuard(dir),
             })
         }
 
@@ -1919,7 +2048,7 @@ mod tests {
 
         async fn close(self) {
             self.browser.close(false).await;
-            let _ = std::fs::remove_dir_all(&self.dir);
+            drop(self._dir);
         }
     }
 
@@ -2058,8 +2187,10 @@ mod tests {
             return;
         };
         let (res, _) = mock.send(&[(ALICE, None), (BOB, None)], 120).await;
-        // Both chats hold yesterday's identical 🔥, which must not count as today's
+        // Both chats hold yesterday's identical 🔥, which must not count as today's, and stuck Alice
+        // must only be clicked once (never double-sent on retry).
         assert_eq!(statuses(&res), ["unconfirmed", "unconfirmed"]);
+        assert_eq!(mock.sends(ALICE).await, 1);
         mock.close().await;
     }
 
@@ -2227,6 +2358,95 @@ mod tests {
         let (res, _) = mock.send(&[(ALICE, None)], 90).await;
         assert_eq!(statuses(&res), ["ok"]);
         assert_eq!(mock.sends(ALICE).await, 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn pass2_verifies_previous_chat_when_later_target_fails_to_switch() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addChat('{CARA}', 'Cara', {{ openDelay: 60000 }})"
+        );
+        let Some(mut mock) = Mock::open("pass2_reopen", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(ALICE, None), (CARA, None)], 90).await;
+        assert_eq!(statuses(&res), ["ok", "failed"]);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn non_first_row_namesake_timeout_never_sends_to_wrong_chat() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alex'); addChat('{BOB}', 'Alex', {{ openDelay: 60000 }}); show('{ALICE}')"
+        );
+        let Some(mut mock) = Mock::open("namesake_timeout", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(BOB, None)], 90).await;
+        assert_eq!(statuses(&res), ["failed"]);
+        assert_eq!(mock.sends(ALICE).await, 0);
+        assert_eq!(mock.sends(BOB).await, 0);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn wrapper_fail_icon_and_friend_emoji_are_not_falsely_confirmed() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); \
+             addMessage('{ALICE}', '🔥', true, {{ failed: true, wrapFail: true }}); \
+             addChat('{BOB}', 'Bob', {{ behaviour: 'vanish', friendReply: '🔥' }})"
+        );
+        let Some(mut mock) = Mock::open("wrap_and_friend", &setup).await else {
+            return;
+        };
+        let q = format!("'dom:' + chats['{ALICE}'].messages[2].id");
+        let anchor = mock
+            .browser
+            .eval_json(&q)
+            .await
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rc = Some(Recheck {
+            message: "🔥".into(),
+            anchors: vec![anchor],
+        });
+        let (res, _) = mock.send(&[(ALICE, rc), (BOB, None)], 90).await;
+        // Alice's earlier message had a wrapper-level fail icon -> treated as absent & resent ok.
+        // Bob's send vanished while friend replied 🔥 -> must NOT confirm friend's 🔥 as ours.
+        assert_eq!(statuses(&res), ["ok", "unconfirmed"]);
+        assert_eq!(mock.sends(ALICE).await, 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn on_sending_error_aborts_before_clicking_send() {
+        let setup = format!("addChat('{ALICE}', 'Alice')");
+        let Some(mut mock) = Mock::open("on_send_err", &setup).await else {
+            return;
+        };
+        let specs = vec![BatchTargetSpec {
+            idx: 0,
+            cid: ALICE.into(),
+            message: "🔥".into(),
+            recheck: None,
+        }];
+        let res = run_sidebar_batch(
+            &mut mock.browser,
+            &specs,
+            None,
+            None,
+            0,
+            300,
+            true,
+            1,
+            Duration::from_secs(30),
+            &mut |_, _| Err(anyhow!("disk full")),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(mock.sends(ALICE).await, 0);
         mock.close().await;
     }
 }

@@ -194,57 +194,96 @@ enum ScheduleAction {
 struct Logger {
     path: Option<PathBuf>,
     file: Option<std::fs::File>,
+    bytes: u64,
+    rotation_failed: bool,
 }
 
 impl Logger {
-    fn open_file(p: &Path) -> Option<std::fs::File> {
+    fn open_file(p: &Path, write_header: bool) -> (Option<std::fs::File>, u64, bool) {
+        let mut rotation_failed = false;
         if let Ok(meta) = std::fs::metadata(p)
             && meta.len() > MAX_LOG_BYTES
         {
             let backup = p.with_extension("log.prev");
-            let _ = std::fs::rename(p, backup);
+            if let Err(err) = std::fs::rename(p, &backup) {
+                eprintln!(
+                    "Warning: could not rotate log file {} -> {}: {err}",
+                    p.display(),
+                    backup.display()
+                );
+                rotation_failed = true;
+            }
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
-        let (date, time) = local_now_parts();
-        let _ = writeln!(f, "\n--- run {date} {time} ---");
-        Some(f)
+        let mut f = match OpenOptions::new().create(true).append(true).open(p) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("Warning: could not open log file {}: {err}", p.display());
+                return (None, 0, rotation_failed);
+            }
+        };
+        let mut bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if write_header {
+            let (date, time) = local_now_parts();
+            let hdr = format!("\n--- run {date} {time} ---\n");
+            if f.write_all(hdr.as_bytes()).is_ok() {
+                bytes = bytes.saturating_add(hdr.len() as u64);
+            }
+        }
+        (Some(f), bytes, rotation_failed)
     }
 
     fn new(path: Option<&Path>) -> Self {
         let owned = path.map(Path::to_path_buf);
-        let file = owned.as_deref().and_then(Self::open_file);
-        Self { path: owned, file }
+        let (file, bytes, rotation_failed) = match owned.as_deref() {
+            Some(p) => Self::open_file(p, true),
+            None => (None, 0, false),
+        };
+        Self {
+            path: owned,
+            file,
+            bytes,
+            rotation_failed,
+        }
     }
 
     fn rotate_if_needed(&mut self) {
         let Some(ref p) = self.path else {
             return;
         };
-        let needs_rotate = self
-            .file
-            .as_ref()
-            .and_then(|f| f.metadata().ok())
-            .map(|m| m.len() > MAX_LOG_BYTES)
-            .unwrap_or(false);
-        if needs_rotate {
+        if self.rotation_failed {
+            return;
+        }
+        if self.bytes > MAX_LOG_BYTES {
             self.file = None;
-            self.file = Self::open_file(p);
+            let (file, bytes, failed) = Self::open_file(p, false);
+            self.file = file;
+            self.bytes = bytes;
+            self.rotation_failed = failed;
+        }
+    }
+
+    fn write_line(&mut self, line: &str) {
+        self.rotate_if_needed();
+        if let Some(f) = &mut self.file
+            && f.write_all(line.as_bytes()).is_ok()
+        {
+            self.bytes = self.bytes.saturating_add(line.len() as u64);
         }
     }
 
     fn info(&mut self, msg: &str) {
         println!("{msg}");
-        self.rotate_if_needed();
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "[{}] {msg}", local_time_now());
+        if self.file.is_some() {
+            let line = format!("[{}] {msg}\n", local_time_now());
+            self.write_line(&line);
         }
     }
 
     fn error(&mut self, msg: &str) {
         eprintln!("{msg}");
-        self.rotate_if_needed();
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "[{}] ERROR: {msg}", local_time_now());
+        if self.file.is_some() {
+            let line = format!("[{}] ERROR: {msg}\n", local_time_now());
+            self.write_line(&line);
         }
     }
 }
@@ -535,7 +574,9 @@ async fn real_main() -> Result<ExitCode> {
                 .find(|t| t.same_identity(&new_target))
             {
                 let old_key = existing.state_key();
-                existing.label = new_target.label.clone();
+                if let Some(custom_label) = cleaned_label {
+                    existing.label = custom_label;
+                }
                 if new_target.user_id.is_some() {
                     existing.user_id = new_target.user_id.clone();
                 }
@@ -744,6 +785,11 @@ async fn real_main() -> Result<ExitCode> {
                             cfg.schedule.task_name
                         );
                     }
+                    if cfg.schedule.enabled {
+                        println!(
+                            "Note: `schedule.enabled` is still true in config.toml; run `tiktok-streak config set schedule.enabled false` or the next run will reinstall it."
+                        );
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -803,13 +849,13 @@ async fn real_main() -> Result<ExitCode> {
             }
 
             if retry {
-                drop(lock);
                 let mut shutdown = ShutdownSignal::new();
                 let outcome = run_with_retries(
                     &base_dir,
                     &config_path,
                     &state_path,
                     &profile_dir,
+                    Some(lock),
                     verbose,
                     "RUN",
                     &mut log,
@@ -986,13 +1032,14 @@ async fn run_with_retries(
     config_path: &Path,
     state_path: &Path,
     profile_dir: &Path,
+    mut initial_lock: Option<RunLock>,
     verbose: bool,
     tag: &str,
     log: &mut Logger,
     shutdown: &mut ShutdownSignal,
 ) -> CycleOutcome {
     log.rotate_if_needed();
-    let cfg = match load_config(config_path) {
+    let initial_cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
             log.error(&format!("[{tag}] Config error: {err:#}"));
@@ -1000,22 +1047,58 @@ async fn run_with_retries(
         }
     };
 
-    let max_attempts = u32::from(cfg.schedule.retry_count) + 1;
-    let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+    let mut max_attempts = u32::from(initial_cfg.schedule.retry_count) + 1;
+    let mut attempt = 1u32;
 
-    for attempt in 1..=max_attempts {
-        let _lock = match RunLock::acquire(base_dir) {
-            Ok(l) => l,
-            Err(LockError::AlreadyHeld) => {
-                log.info(&format!(
-                    "[{tag}] Another tiktok-streak process is active; skipping cycle."
-                ));
-                return CycleOutcome::Completed;
+    while attempt <= max_attempts {
+        let cfg = match load_config(config_path) {
+            Ok(c) => {
+                max_attempts = u32::from(c.schedule.retry_count) + 1;
+                c
             }
-            Err(LockError::Io(err)) => {
-                log.error(&format!("[{tag}] Lock error: {err:#}"));
+            Err(err) => {
+                log.error(&format!("[{tag}] Config error: {err:#}"));
                 return CycleOutcome::Failed;
             }
+        };
+        let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+
+        let lock = match initial_lock.take() {
+            Some(l) => l,
+            None => match RunLock::acquire(base_dir) {
+                Ok(l) => l,
+                Err(LockError::AlreadyHeld) if attempt == 1 => {
+                    log.info(&format!(
+                        "[{tag}] Another tiktok-streak process is active; skipping cycle."
+                    ));
+                    return CycleOutcome::Completed;
+                }
+                Err(LockError::AlreadyHeld) => {
+                    log.info(&format!(
+                        "[{tag}] Attempt {attempt}/{max_attempts}: another tiktok-streak process holds the lock."
+                    ));
+                    if attempt < max_attempts {
+                        log.info(&format!(
+                            "[{tag}] Retrying in {}m...",
+                            cfg.schedule.retry_interval_mins
+                        ));
+                        tokio::select! {
+                            _ = sleep(retry_wait) => {}
+                            _ = shutdown.wait() => {
+                                log.info(&format!("[{tag}] Shutdown signal received during retry backoff."));
+                                return CycleOutcome::Shutdown;
+                            }
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return CycleOutcome::Failed;
+                }
+                Err(LockError::Io(err)) => {
+                    log.error(&format!("[{tag}] Lock error: {err:#}"));
+                    return CycleOutcome::Failed;
+                }
+            },
         };
 
         let mut state = match load_state(state_path) {
@@ -1078,7 +1161,7 @@ async fn run_with_retries(
                 "[{tag}] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
                 cfg.schedule.retry_interval_mins
             ));
-            drop(_lock);
+            drop(lock);
             tokio::select! {
                 _ = sleep(retry_wait) => {}
                 _ = shutdown.wait() => {
@@ -1087,6 +1170,7 @@ async fn run_with_retries(
                 }
             }
         }
+        attempt += 1;
     }
     CycleOutcome::Failed
 }
@@ -1119,6 +1203,7 @@ async fn cmd_daemon(
             config_path,
             state_path,
             profile_dir,
+            None,
             verbose,
             "DAEMON",
             &mut log,
@@ -1199,6 +1284,7 @@ async fn cmd_daemon(
             config_path,
             state_path,
             profile_dir,
+            None,
             verbose,
             "DAEMON",
             &mut log,
@@ -1405,14 +1491,19 @@ fn cmd_config(
             // Edit a temporary copy (with .toml extension for syntax highlighting) so invalid syntax
             // never leaves a broken config.toml on disk.
             let tmp_edit = base_dir.join(format!("config.tmp.{}.toml", std::process::id()));
-            if config_path.exists() {
-                std::fs::copy(config_path, &tmp_edit).with_context(|| {
-                    format!("Failed copying {} for editing", config_path.display())
+            let original_bytes = if config_path.exists() {
+                let bytes = std::fs::read(config_path).with_context(|| {
+                    format!("Failed reading {} for editing", config_path.display())
                 })?;
+                std::fs::write(&tmp_edit, &bytes).with_context(|| {
+                    format!("Failed writing {} for editing", tmp_edit.display())
+                })?;
+                Some(bytes)
             } else {
                 save_config(&tmp_edit, &Config::default())?;
-            }
-            let mut guard = TempFileGuard(Some(tmp_edit.clone()));
+                None
+            };
+            let guard = TempFileGuard(Some(tmp_edit.clone()));
 
             let (prog, args) = resolve_editor_command()?;
             let status = std::process::Command::new(&prog)
@@ -1430,9 +1521,20 @@ fn cmd_config(
                 .context("Edited config failed validation; original config.toml left untouched")?;
 
             let _lock = RunLock::acquire_anyhow(base_dir)?;
-            std::fs::rename(&tmp_edit, config_path)
-                .with_context(|| format!("Failed replacing {}", config_path.display()))?;
-            guard.0 = None;
+            let current_bytes = if config_path.exists() {
+                Some(std::fs::read(config_path).with_context(|| {
+                    format!("Failed re-reading {} before save", config_path.display())
+                })?)
+            } else {
+                None
+            };
+            if current_bytes != original_bytes {
+                return Err(anyhow!(
+                    "config.toml was modified by another command while your editor was open; aborting to avoid overwriting those changes"
+                ));
+            }
+            save_config(config_path, &cfg)?;
+            drop(guard);
             println!("Config validated & saved ({} targets).", cfg.targets.len());
 
             let mut state = load_state(state_path)?;
@@ -1601,15 +1703,17 @@ async fn cmd_login(
         } else {
             println!("Login detected! Session saved to {}", profile_dir.display());
         }
-        match load_state(state_path) {
-            Ok(mut state) => {
-                let mut log = Logger::new(None);
-                sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
-            }
-            Err(err) => {
-                eprintln!(
-                    "[SCHEDULE] Skipped schedule sync because state.json could not be read: {err:#}"
-                );
+        if !cfg.targets.is_empty() {
+            match load_state(state_path) {
+                Ok(mut state) => {
+                    let mut log = Logger::new(None);
+                    sync_schedule_if_needed(&cfg, &mut state, state_path, base_dir, &mut log, true);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[SCHEDULE] Skipped schedule sync because state.json could not be read: {err:#}"
+                    );
+                }
             }
         }
         Ok(ExitCode::SUCCESS)
@@ -1636,19 +1740,37 @@ fn sync_schedule_if_needed(
             }
         });
         if let Some(prev_name) = target_to_remove {
+            let self_unload = schedule::running_as_scheduled_task_for(&prev_name);
+            if self_unload {
+                // On macOS, unloading our own LaunchAgent terminates this process, so clear state
+                // and write the log entry before calling launchctl bootout.
+                log.info(&format!(
+                    "[SCHEDULE] Removing disabled {} task '{prev_name}'.",
+                    schedule::platform_scheduler_name()
+                ));
+                state.schedule_signature = None;
+                state.installed_task_name = None;
+                let _ = save_state(state_path, state);
+            }
             match schedule::remove_task_by_name(&prev_name) {
                 Ok(removed) => {
-                    if removed {
+                    if removed && !self_unload {
                         log.info(&format!(
                             "[SCHEDULE] Removed disabled {} task '{prev_name}'.",
                             schedule::platform_scheduler_name()
                         ));
                     }
-                    state.schedule_signature = None;
-                    state.installed_task_name = None;
-                    let _ = save_state(state_path, state);
+                    if !self_unload {
+                        state.schedule_signature = None;
+                        state.installed_task_name = None;
+                        let _ = save_state(state_path, state);
+                    }
                 }
                 Err(err) => {
+                    if self_unload {
+                        state.installed_task_name = Some(prev_name.clone());
+                        let _ = save_state(state_path, state);
+                    }
                     // Keep installed_task_name intact so future runs retry removal
                     log.error(&format!(
                         "[SCHEDULE] Failed removing disabled task '{prev_name}': {err:#}"
@@ -1670,7 +1792,13 @@ fn sync_schedule_if_needed(
         return;
     }
 
-    if schedule::running_as_scheduled_task() {
+    let active_task = state
+        .installed_task_name
+        .as_deref()
+        .unwrap_or(&cfg.schedule.task_name);
+    if schedule::running_as_scheduled_task_for(&cfg.schedule.task_name)
+        || schedule::running_as_scheduled_task_for(active_task)
+    {
         log.info(
             "[SCHEDULE] Settings changed. Run `tiktok-streak schedule install` once to apply them to the scheduled task.",
         );
@@ -1713,8 +1841,8 @@ struct SendLedger<'a> {
     path: &'a Path,
     /// Records as they were before this run, put back when TikTok says a message was not sent.
     before: BTreeMap<String, Option<SentRecord>>,
-    /// Sends clicked in this run without a result yet, as state key and label.
-    clicked: BTreeMap<String, String>,
+    /// Sends clicked in this run without a result yet, as state key -> (label, click_time).
+    clicked: BTreeMap<String, (String, String)>,
 }
 
 impl<'a> SendLedger<'a> {
@@ -1727,54 +1855,85 @@ impl<'a> SendLedger<'a> {
         }
     }
 
-    /// The send button is about to be clicked. On an error it must not be.
+    /// The send button is about to be clicked. On an error it must not be, and all in-memory
+    /// mutations are rolled back so callers never treat an unclicked target as unconfirmed.
     fn sending(&mut self, target: &Target, message: &str, anchors: Vec<String>) -> Result<()> {
         let key = target.state_key();
         let (date, time) = local_now_parts();
-        self.clicked.insert(key.clone(), target.label.clone());
         // A `--force` resend must not make a target due again that already got today's message
         if let Some(rec) = self.state.sent.get(&key)
             && rec.confirmed
             && rec.date == date
         {
+            self.clicked.insert(key, (target.label.clone(), time));
             return Ok(());
         }
+        let had_before = self.before.contains_key(&key);
         let prev = self.state.sent.insert(
             key.clone(),
             SentRecord {
                 label: target.label.clone(),
-                date,
-                time,
+                date: date.clone(),
+                time: time.clone(),
                 message: message.to_string(),
                 confirmed: false,
                 anchors,
             },
         );
-        self.before.entry(key).or_insert(prev);
-        save_state(self.path, self.state).context("Stopped before sending")
+        // If replacing a same-day unconfirmed record from an earlier run, `recheckSent` already
+        // proved that earlier send was absent; don't resurrect it if this send is rejected.
+        let restore_on_not_sent = match &prev {
+            Some(r) if !r.confirmed && r.date == date => None,
+            _ => prev.clone(),
+        };
+        if !had_before {
+            self.before.insert(key.clone(), restore_on_not_sent);
+        }
+        if let Err(err) = save_state(self.path, self.state).context("Stopped before sending") {
+            match prev {
+                Some(p) => {
+                    self.state.sent.insert(key.clone(), p);
+                }
+                None => {
+                    self.state.sent.remove(&key);
+                }
+            }
+            if !had_before {
+                self.before.remove(&key);
+            }
+            return Err(err);
+        }
+        self.clicked.insert(key, (target.label.clone(), time));
+        Ok(())
     }
 
-    /// The message was seen in the chat.
-    fn confirmed(&mut self, target: &Target, message: &str) -> Result<()> {
+    /// The message was seen in the chat. Pass `flush = false` inside a batch result loop and call
+    /// `flush()` once afterwards to avoid redundant fsyncs.
+    fn confirmed(&mut self, target: &Target, message: &str, flush: bool) -> Result<()> {
         let key = target.state_key();
-        self.clicked.remove(&key);
+        let click_time = self.clicked.remove(&key).map(|(_, t)| t);
         if let Some(rec) = self.state.sent.get_mut(&key) {
             if rec.confirmed {
-                // `--force` resend of a target already confirmed today: refresh time & message. The day
-                // stays the day of the click, or a run past midnight would skip the next day.
-                rec.time = local_now_parts().1;
+                // `--force` resend of a target already confirmed today: refresh click time & message.
+                // Keep rec.date from the click day so confirming past midnight never skips tomorrow.
+                if let Some(t) = click_time {
+                    rec.time = t;
+                }
                 rec.message = message.to_string();
             } else {
                 rec.confirmed = true;
             }
             rec.anchors.clear();
         }
-        save_state(self.path, self.state)
+        if flush {
+            save_state(self.path, self.state)?;
+        }
+        Ok(())
     }
 
     /// Sends of this run that are still not confirmed.
     fn unconfirmed(&self) -> Vec<&str> {
-        self.clicked.values().map(String::as_str).collect()
+        self.clicked.values().map(|(l, _)| l.as_str()).collect()
     }
 
     /// Whether this specific target was sent in this run and is still unconfirmed.
@@ -1783,7 +1942,7 @@ impl<'a> SendLedger<'a> {
     }
 
     /// The message certainly did not go out, so the target is due again.
-    fn not_sent(&mut self, target: &Target) -> Result<()> {
+    fn not_sent(&mut self, target: &Target, flush: bool) -> Result<()> {
         let key = target.state_key();
         self.clicked.remove(&key);
         match self.before.remove(&key) {
@@ -1795,6 +1954,13 @@ impl<'a> SendLedger<'a> {
             }
             None => return Ok(()),
         }
+        if flush {
+            save_state(self.path, self.state)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
         save_state(self.path, self.state)
     }
 }
@@ -2020,6 +2186,7 @@ async fn execute_run(
             verify_total_ms = batch.verify_total_ms;
 
             let mut seen_spec_indices = std::collections::HashSet::with_capacity(specs.len());
+            let mut batch_state_dirty = false;
             for item in batch.results {
                 let Some(target) = due.get(item.idx) else {
                     return Err(anyhow!(
@@ -2050,7 +2217,8 @@ async fn execute_run(
                         } else {
                             log.info(&format!("  [OK] Sent \"{msg}\" -> {}", target.label));
                         }
-                        ledger.confirmed(target, msg)?;
+                        ledger.confirmed(target, msg, false)?;
+                        batch_state_dirty = true;
                     }
                     "unconfirmed" => {
                         let err = unconfirmed_note(&item.error);
@@ -2072,7 +2240,8 @@ async fn execute_run(
                         failures.push((target.label.clone(), item.error));
                     }
                     _ => {
-                        ledger.not_sent(target)?;
+                        ledger.not_sent(target, false)?;
+                        batch_state_dirty = true;
                         let err = if item.error.is_empty() {
                             "Send failed".to_string()
                         } else {
@@ -2082,6 +2251,9 @@ async fn execute_run(
                         failures.push((target.label.clone(), err));
                     }
                 }
+            }
+            if batch_state_dirty {
+                ledger.flush()?;
             }
 
             for spec in &specs {
@@ -2131,7 +2303,7 @@ async fn execute_run(
                                 target.label
                             ));
                         }
-                        ledger.confirmed(target, msg)?;
+                        ledger.confirmed(target, msg, true)?;
                     }
                     Ok((d_out, v_opt)) => {
                         let unconfirmed =
@@ -2144,7 +2316,7 @@ async fn execute_run(
                             err = unconfirmed_note(&err);
                             log.error(&format!("  [CHECK] {}: {err}", target.label));
                         } else {
-                            ledger.not_sent(target)?;
+                            ledger.not_sent(target, true)?;
                             log.error(&format!("  [FAIL] {}: {err}", target.label));
                         }
                         failures.push((target.label.clone(), err));
@@ -2530,8 +2702,8 @@ mod tests {
         assert_eq!(on_disk.sent.len(), 3);
         assert!(on_disk.sent.values().all(|r| !r.confirmed));
 
-        ledger.confirmed(sent, "🔥").unwrap();
-        ledger.not_sent(rejected).unwrap();
+        ledger.confirmed(sent, "🔥", true).unwrap();
+        ledger.not_sent(rejected, true).unwrap();
         assert_eq!(ledger.unconfirmed(), ["Duplicate"]);
         assert!(ledger.is_unconfirmed(pending));
         // A different target sharing the same label is not reported as unconfirmed
@@ -2547,6 +2719,13 @@ mod tests {
         assert_eq!(recheck.anchors, ["dom:7000000000000000001"]);
         // Yesterday's leftovers don't matter any more
         assert!(recheck_for(&state, pending, "2000-01-01").is_none());
+
+        // Replacing a disproven same-day unconfirmed record then failing must not resurrect it
+        let mut state2 = state;
+        let mut ledger2 = SendLedger::new(&mut state2, &path);
+        ledger2.sending(pending, "🔥", vec![]).unwrap();
+        ledger2.not_sent(pending, true).unwrap();
+        assert!(!ledger2.state.sent.contains_key(&pending.state_key()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2565,22 +2744,26 @@ mod tests {
         let mut ledger = SendLedger::new(&mut state, &path);
         ledger.sending(target, "🔥", vec![]).unwrap();
         ledger.sending(target, "🔥", vec![]).unwrap();
-        ledger.not_sent(target).unwrap();
+        ledger.not_sent(target, true).unwrap();
         assert_eq!(ledger.state.sent["cid:0:1:1:111"].date, "2026-01-01");
 
         // An unconfirmed `--force` resend leaves today's confirmed record alone; confirming updates it
         ledger.sending(target, "🔥", vec![]).unwrap();
-        ledger.confirmed(target, "🔥").unwrap();
+        ledger.confirmed(target, "🔥", true).unwrap();
         ledger.sending(target, "again", vec![]).unwrap();
         assert!(ledger.is_unconfirmed(target));
         assert!(ledger.state.sent["cid:0:1:1:111"].confirmed);
         assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "🔥");
-        ledger.confirmed(target, "again").unwrap();
+        ledger.confirmed(target, "again", true).unwrap();
         assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "again");
 
-        // No click without a record on disk
+        // Failed save_state rolls back all in-memory ledger mutations (not clicked, not in state.sent)
+        let other = &sample_targets()[1];
         let mut ledger = SendLedger::new(&mut state, Path::new("/no/such/dir/state.json"));
-        assert!(ledger.sending(&sample_targets()[1], "🔥", vec![]).is_err());
+        assert!(ledger.sending(other, "🔥", vec![]).is_err());
+        assert!(!ledger.is_unconfirmed(other));
+        assert!(ledger.unconfirmed().is_empty());
+        assert!(!ledger.state.sent.contains_key(&other.state_key()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2607,5 +2790,12 @@ mod tests {
             run.unwrap().command,
             Commands::Run { retry: true, .. }
         ));
+        // `--retry` conflicts with interactive/manual override flags
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--headed"]).is_err());
+        assert!(Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--only", "a"]).is_err());
+        assert!(
+            Cli::try_parse_from(["tiktok-streak", "run", "--retry", "--message", "hi"]).is_err()
+        );
     }
 }

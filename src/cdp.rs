@@ -644,6 +644,9 @@ impl BrowserSession {
     /// cookies flush cleanly; regular runs still wait up to 700ms (returning immediately on exit)
     /// so rotated session cookies flush without forced kills.
     pub async fn close(mut self, wait_for_flush: bool) {
+        if self.exited {
+            return;
+        }
         let (cdp_ms, wait_ms) = if wait_for_flush {
             (1500, 1800)
         } else {
@@ -700,6 +703,9 @@ fn remove_foreign_profile_lock(profile: &Path) {
         return;
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    if len == 0 {
+        return;
+    }
     let host = String::from_utf8_lossy(&buf[..len]);
 
     // The lock is a symlink to `<hostname>-<pid>`
@@ -794,7 +800,7 @@ async fn fetch_local_json_list(port: u16) -> Result<Vec<CdpTarget>> {
         let h_end = header_end.ok_or_else(|| anyhow!("Malformed HTTP response from CDP"))?;
         let headers = String::from_utf8_lossy(&buf[..h_end]);
         let status_line = headers.lines().next().unwrap_or_default();
-        if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        if status_line.split_whitespace().nth(1) != Some("200") {
             return Err(anyhow!(
                 "Unexpected CDP /json/list HTTP status: {status_line}"
             ));
@@ -1115,7 +1121,7 @@ mod tests {
         assert_eq!(chunked_targets.len(), 1);
         s_chunk.await.unwrap();
 
-        // 3. Non-200 status is rejected
+        // 3. Non-200 status is rejected (even if "200" appears in the reason phrase)
         let err_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
         let err_port = err_listener.local_addr().unwrap().port();
         let s2 = tokio::spawn(async move {
@@ -1123,11 +1129,43 @@ mod tests {
             let mut buf = [0u8; 256];
             let _ = sock.read(&mut buf).await;
             let _ = sock
-                .write_all(b"HTTP/1.1 500 Internal Error\r\nContent-Length: 2\r\n\r\n[]")
+                .write_all(b"HTTP/1.1 500 Internal Error 200\r\nContent-Length: 2\r\n\r\n[]")
                 .await;
         });
         assert!(fetch_local_json_list(err_port).await.is_err());
         s2.await.unwrap();
+
+        // 4. Content-Length > 256 KiB is rejected
+        let cl_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let cl_port = cl_listener.local_addr().unwrap().port();
+        let s3 = tokio::spawn(async move {
+            let (mut sock, _) = cl_listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n[]")
+                .await;
+        });
+        assert!(fetch_local_json_list(cl_port).await.is_err());
+        s3.await.unwrap();
+
+        // 5. Streaming body > 256 KiB without Content-Length is rejected
+        let big_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let big_port = big_listener.local_addr().unwrap().port();
+        let s4 = tokio::spawn(async move {
+            let (mut sock, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            let pad = vec![b' '; 64 * 1024];
+            for _ in 0..5 {
+                if sock.write_all(&pad).await.is_err() {
+                    break;
+                }
+            }
+        });
+        assert!(fetch_local_json_list(big_port).await.is_err());
+        s4.await.unwrap();
     }
 
     #[tokio::test]

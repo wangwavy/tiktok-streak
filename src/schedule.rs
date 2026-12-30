@@ -93,6 +93,11 @@ pub fn escape_systemd_path(path: &str) -> Result<String> {
             "Systemd WorkingDirectory must be an absolute path: {path:?}"
         ));
     }
+    if path.ends_with('\\') || path.trim() != path {
+        return Err(anyhow!(
+            "Systemd WorkingDirectory cannot end with '\\' or have surrounding whitespace: {path:?}"
+        ));
+    }
     Ok(path.replace('%', "%%"))
 }
 
@@ -514,11 +519,18 @@ pub fn upsert_crontab_block(
     Ok(out)
 }
 
-/// True inside a run that launchd started. Reloading the agent from there would kill that very run
-/// and leave the agent unloaded. The other schedulers let a task replace itself.
-pub fn running_as_scheduled_task() -> bool {
+/// Matches a macOS `XPC_SERVICE_NAME` against the exact LaunchAgent label for `task_name`.
+pub fn macos_service_matches(service_name: &str, task_name: &str) -> bool {
+    macos_launchd_label(task_name)
+        .map(|label| service_name == label)
+        .unwrap_or(false)
+}
+
+/// True inside a run that launchd started for `task_name`. Reloading or unloading that agent from
+/// inside its own run terminates this process. The other schedulers let a task replace itself.
+pub fn running_as_scheduled_task_for(task_name: &str) -> bool {
     cfg!(target_os = "macos")
-        && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n.starts_with("com.tiktokstreak."))
+        && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| macos_service_matches(&n, task_name))
 }
 
 // ───────────────────────────── Windows implementation ─────────────────────────────
@@ -577,6 +589,27 @@ pub fn install_task(
 }
 
 #[cfg(target_os = "windows")]
+#[cfg(target_os = "windows")]
+fn windows_task_not_found(task_name: &str, stderr: &str, stdout: &str) -> bool {
+    if is_not_found_output(stderr, stdout) {
+        return true;
+    }
+    // Locale-independent fallback for non-English Windows where schtasks.exe localizes its errors.
+    // `task_name` is already validated to `[A-Za-z0-9_-]+`.
+    if validate_task_name(task_name).is_err() {
+        return false;
+    }
+    let ps_cmd = format!(
+        "if (Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 2 }}"
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .output()
+        .map(|o| o.status.code() == Some(2))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
 pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     // Defense in depth: reject wildcards (`*`), path traversal (`\`), or spaces before calling schtasks.
     validate_task_name(task_name)?;
@@ -589,7 +622,7 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(task_name, &stderr, &stdout) {
         return Ok(false);
     }
     Err(anyhow!(
@@ -618,7 +651,7 @@ pub fn task_exists(cfg: &ScheduleConfig) -> Result<bool> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(&cfg.task_name, &stderr, &stdout) {
         return Ok(false);
     }
     Err(anyhow!(
@@ -643,7 +676,7 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if is_not_found_output(&stderr, &stdout) {
+    if windows_task_not_found(&cfg.task_name, &stderr, &stdout) {
         return Ok(None);
     }
     Err(anyhow!(
@@ -678,17 +711,29 @@ fn macos_gui_domain() -> String {
 
 #[cfg(target_os = "macos")]
 fn unload_macos_agent(domain: &str, label: &str, plist_path: &Path) {
-    let _ = Command::new("launchctl")
+    let booted_label = Command::new("launchctl")
         .args(["bootout", &format!("{domain}/{label}")])
-        .output();
-    let _ = Command::new("launchctl")
-        .args(["bootout", domain])
-        .arg(plist_path)
-        .output();
-    let _ = Command::new("launchctl")
-        .args(["unload", "-w"])
-        .arg(plist_path)
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let booted_plist = if !booted_label && plist_path.exists() {
+        Command::new("launchctl")
+            .args(["bootout", domain])
+            .arg(plist_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    // Only fall back to legacy `unload` when bootout did not unload it, and never pass `-w`
+    // (which persists a disabled override in launchd's DB that blocks future `bootstrap` calls).
+    if !booted_label && !booted_plist && plist_path.exists() {
+        let _ = Command::new("launchctl")
+            .arg("unload")
+            .arg(plist_path)
+            .output();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -715,6 +760,10 @@ pub fn install_task(
 
     let domain = macos_gui_domain();
     unload_macos_agent(&domain, &label, &plist_path);
+    // Clear any stale disabled override before bootstrapping the LaunchAgent
+    let _ = Command::new("launchctl")
+        .args(["enable", &format!("{domain}/{label}")])
+        .output();
 
     let out = Command::new("launchctl")
         .args(["bootstrap", &domain])
@@ -750,8 +799,8 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     let label = macos_launchd_label(task_name)?;
     let existed = plist_path.exists();
     let domain = macos_gui_domain();
-    // From inside the agent's own run the unload ends this process, so the plist has to go first
-    let from_own_run = running_as_scheduled_task();
+    // From inside this agent's own run, `bootout` terminates this process, so remove the plist first
+    let from_own_run = running_as_scheduled_task_for(task_name);
     if !from_own_run {
         unload_macos_agent(&domain, &label, &plist_path);
     }
@@ -968,10 +1017,18 @@ pub fn install_task(
         return Ok(());
     }
 
-    // Fallback: user crontab
+    // Fallback: user crontab (also remove any stale systemd user units for the same task)
     let existing = read_user_crontab()?;
     let updated = upsert_crontab_block(&existing, cfg, exe_path, base_dir)?;
-    write_user_crontab(&updated)
+    write_user_crontab(&updated)?;
+    if let Ok(unit) = linux_systemd_unit_name(&cfg.task_name)
+        && let Ok(dir) = systemd_user_dir()
+    {
+        for ext in ["timer", "service"] {
+            let _ = std::fs::remove_file(dir.join(format!("{unit}.{ext}")));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1242,6 +1299,21 @@ mod tests {
             r#""a\\b\"c%%d$$e""#
         );
         assert!(quote_systemd_arg("bad\nline").is_err());
+        assert_eq!(
+            escape_systemd_path("/home/100% dir").unwrap(),
+            "/home/100%% dir"
+        );
+        assert!(escape_systemd_path("relative/path").is_err());
+        assert!(escape_systemd_path("/trailing/backslash\\").is_err());
+        assert!(escape_systemd_path("/trailing/space ").is_err());
+        assert!(macos_service_matches(
+            "com.tiktokstreak.tiktokstreak",
+            "TikTokStreak"
+        ));
+        assert!(!macos_service_matches(
+            "com.tiktokstreak.other",
+            "TikTokStreak"
+        ));
     }
 
     #[test]

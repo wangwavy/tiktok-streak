@@ -47,7 +47,7 @@
   const renderList = () => {
     const list = document.querySelector('[data-e2e="dm-new-message-list"]');
     const chat = chats[open];
-    const have = new Set([...list.children].map((el) => el._mockId));
+    const have = new Set([...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')].map((el) => el._mockId));
     for (const m of chat.messages) {
       if (have.has(m.id)) continue;
       const el = document.createElement('div');
@@ -68,8 +68,17 @@
       const bubble = document.createElement('span');
       bubble.innerText = m.text;
       el.append(bubble);
-      if (m.failed) el.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
-      list.append(el);
+      if (m.failed && !m.wrapFail) el.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
+      let node = el;
+      if (m.wrapFail) {
+        const wrap = document.createElement('div');
+        wrap.className = 'msg-wrap';
+        wrap.append(el);
+        wrap.insertAdjacentHTML('beforeend', '<i data-e2e="dm-send-fail">!</i>');
+        node = wrap;
+      }
+      if (m.prepend) list.prepend(node);
+      else list.append(node);
     }
   };
 
@@ -95,12 +104,17 @@
     chat.sends++;
     if (chat.behaviour === 'stuck') return;             // click does nothing, text stays in the box
     box.textContent = '';
-    if (chat.behaviour === 'vanish') return;            // box clears but no bubble ever shows up
+    if (chat.behaviour === 'vanish') {
+      if (chat.friendReply) {
+        addMessage(cid, chat.friendReply, false);
+        renderList();
+      }
+      return;            // box clears but our bubble never shows up
+    }
     addMessage(cid, text, true, { failed: chat.behaviour === 'rejected' });
     renderList();
     if (chat.behaviour === 'captcha')
       document.body.insertAdjacentHTML('beforeend', '<div id="captcha_container">Verify to continue</div>');
     if (chat.behaviour === 'reload') setTimeout(() => location.reload(), 50);
-    if (chat.behaviour === 'hang') setTimeout(() => { for (;;); }, 50);
   };
 </script>
