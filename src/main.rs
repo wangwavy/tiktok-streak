@@ -559,15 +559,15 @@ async fn real_main() -> Result<ExitCode> {
                 }
                 println!("Updated existing target in config.toml: {updated_label}");
             } else {
-                println!(
-                    "Added {} (user_id={:?}, conversation_id={:?}) to {}",
-                    new_target.label,
-                    new_target.user_id,
-                    new_target.conversation_id,
-                    config_path.display()
-                );
+                let added_label = new_target.label.clone();
+                let added_uid = new_target.user_id.clone();
+                let added_cid = new_target.conversation_id.clone();
                 cfg.targets.push(new_target);
                 save_config(&config_path, &cfg)?;
+                println!(
+                    "Added {added_label} (user_id={added_uid:?}, conversation_id={added_cid:?}) to {}",
+                    config_path.display()
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -883,7 +883,9 @@ impl ShutdownSignal {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = async {
                     if let Some(ref mut s) = self.sigterm {
-                        s.recv().await;
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -904,8 +906,12 @@ enum CycleOutcome {
     Shutdown,
 }
 
-/// Computes the wall-clock duration from `now` until the next local occurrence of `HH:MM:00`.
-fn duration_until_next_run(now: chrono::DateTime<chrono::Local>, hour: u8, minute: u8) -> Duration {
+/// Computes the exact local `DateTime` of the next occurrence of `HH:MM:00` strictly after `now`.
+fn next_run_datetime(
+    now: chrono::DateTime<chrono::Local>,
+    hour: u8,
+    minute: u8,
+) -> chrono::DateTime<chrono::Local> {
     use chrono::{Duration as ChronoDuration, LocalResult, NaiveTime, TimeZone};
     let target_time =
         NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0).unwrap_or(NaiveTime::MIN);
@@ -927,13 +933,22 @@ fn duration_until_next_run(now: chrono::DateTime<chrono::Local>, hour: u8, minut
     };
 
     let today = now.date_naive();
-    let next = resolve_day(today)
+    resolve_day(today)
         .filter(|&dt| dt > now)
         .or_else(|| resolve_day(today + ChronoDuration::days(1)))
-        .unwrap_or_else(|| now + ChronoDuration::hours(24));
+        .unwrap_or_else(|| now + ChronoDuration::hours(24))
+}
 
-    let millis = (next - now).num_milliseconds().max(1000) as u64;
-    Duration::from_millis(millis)
+/// Computes the remaining wall-clock duration until `target_dt`, returning `None` if already reached.
+fn remaining_until(
+    now: chrono::DateTime<chrono::Local>,
+    target_dt: chrono::DateTime<chrono::Local>,
+) -> Option<Duration> {
+    if now >= target_dt {
+        return None;
+    }
+    let millis = (target_dt - now).num_milliseconds().max(1) as u64;
+    Some(Duration::from_millis(millis))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1107,7 +1122,8 @@ async fn cmd_daemon(
         }
 
         let (hour, minute) = last_valid_hhmm;
-        let total_wait = duration_until_next_run(chrono::Local::now(), hour, minute);
+        let target_dt = next_run_datetime(chrono::Local::now(), hour, minute);
+        let total_wait = remaining_until(chrono::Local::now(), target_dt).unwrap_or(Duration::ZERO);
         log.info(&format!(
             "[DAEMON] Next run scheduled for {:02}:{:02} local time (sleeping {}m {}s).",
             hour,
@@ -1116,29 +1132,24 @@ async fn cmd_daemon(
             total_wait.as_secs() % 60
         ));
 
-        // Sleep in bounded 60s chunks so host suspend/NTP jumps and schedule.time edits take effect promptly.
+        // Sleep in bounded 60s chunks against fixed `target_dt` so timer jitter, host suspend,
+        // or NTP forward jumps never roll over and skip today's run, while config edits apply quickly.
         let mut target_changed = false;
-        loop {
-            let now = chrono::Local::now();
-            let remaining = duration_until_next_run(now, hour, minute);
-            if remaining <= Duration::from_secs(60) {
-                tokio::select! {
-                    _ = sleep(remaining + Duration::from_secs(1)) => {}
-                    _ = shutdown.wait() => {
-                        log.info("[DAEMON] Shutting down cleanly.");
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                }
-                break;
-            }
+        while let Some(remaining) = remaining_until(chrono::Local::now(), target_dt) {
+            let chunk = if remaining <= Duration::from_secs(60) {
+                remaining + Duration::from_secs(1)
+            } else {
+                Duration::from_secs(60)
+            };
             tokio::select! {
-                _ = sleep(Duration::from_secs(60)) => {}
+                _ = sleep(chunk) => {}
                 _ = shutdown.wait() => {
                     log.info("[DAEMON] Shutting down cleanly.");
                     return Ok(ExitCode::SUCCESS);
                 }
             }
-            if let Ok(hhmm) = load_config(config_path).and_then(|c| c.schedule.parse_hh_mm())
+            if remaining > Duration::from_secs(60)
+                && let Ok(hhmm) = load_config(config_path).and_then(|c| c.schedule.parse_hh_mm())
                 && hhmm != last_valid_hhmm
             {
                 target_changed = true;
@@ -1727,15 +1738,15 @@ async fn execute_run(
     }
 
     let session_res: Result<SessionOutcome> = async {
-        if !browser.has_tiktok_session().await.unwrap_or(false) {
+        if !browser
+            .has_tiktok_session()
+            .await
+            .context("Failed checking TikTok session cookie via CDP")?
+        {
             return Err(anyhow!(
                 "No TikTok session cookie found. Run `tiktok-streak login` first."
             ));
         }
-
-        let t_inbox = Instant::now();
-        tiktok::open_messages_inbox(&mut browser, verbose).await?;
-        let inbox_ms = t_inbox.elapsed().as_millis();
 
         let mut sent_ok = 0usize;
         let mut failures: Vec<(String, String)> = Vec::new();
@@ -1757,6 +1768,34 @@ async fn execute_run(
             messages.push(msg);
         }
 
+        // Pre-warm target #1's chat pane in parallel with inbox hydration via `?u=<first_uid>`
+        // only when target #1 is a DM whose conversation_id actually belongs to that user_id.
+        let (preload_cid, preload_uid) = specs
+            .first()
+            .and_then(|first| {
+                let t = due.get(first.idx)?;
+                if t.is_group {
+                    return None;
+                }
+                let uid = t
+                    .user_id
+                    .as_deref()
+                    .filter(|u| config::is_valid_numeric_id(u))?;
+                if !first.cid.split(':').any(|part| part == uid) {
+                    return None;
+                }
+                Some((Some(first.cid.as_str()), Some(uid)))
+            })
+            .unwrap_or((None, None));
+
+        let inbox_ms = if !specs.is_empty() {
+            let t_inbox = Instant::now();
+            tiktok::open_messages_inbox(&mut browser, preload_uid, verbose).await?;
+            t_inbox.elapsed().as_millis()
+        } else {
+            0
+        };
+
         let mut dispatch_total_ms = 0u64;
         let mut settle_total_ms = 0u64;
         let mut verify_total_ms = 0u64;
@@ -1766,6 +1805,8 @@ async fn execute_run(
             let batch = tiktok::run_sidebar_batch(
                 &mut browser,
                 &specs,
+                preload_cid,
+                preload_uid,
                 cfg.behavior.pacing_ms,
                 cfg.behavior.settle_ms,
                 cfg.behavior.verify_delivery,
@@ -2207,21 +2248,56 @@ mod tests {
     }
 
     #[test]
-    fn computes_duration_until_next_local_schedule_time() {
+    fn computes_duration_until_next_local_schedule_time_and_handles_overshoot() {
         use chrono::{NaiveDate, TimeZone};
         let base_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
         let morning = chrono::Local
             .from_local_datetime(&base_date.and_hms_opt(8, 0, 0).unwrap())
             .single()
             .unwrap();
-        let d_same_day = duration_until_next_run(morning, 9, 30);
-        assert_eq!(d_same_day.as_secs(), 90 * 60);
+        let target_same = next_run_datetime(morning, 9, 30);
+        assert_eq!(
+            remaining_until(morning, target_same).unwrap().as_secs(),
+            90 * 60
+        );
 
-        let d_next_day = duration_until_next_run(morning, 0, 0);
-        assert_eq!(d_next_day.as_secs(), 16 * 3600);
+        let target_next = next_run_datetime(morning, 0, 0);
+        assert_eq!(
+            remaining_until(morning, target_next).unwrap().as_secs(),
+            16 * 3600
+        );
 
         // Exact boundary schedules for tomorrow (never 0s spin)
-        let d_exact = duration_until_next_run(morning, 8, 0);
-        assert_eq!(d_exact.as_secs(), 24 * 3600);
+        let target_exact = next_run_datetime(morning, 8, 0);
+        assert_eq!(
+            remaining_until(morning, target_exact).unwrap().as_secs(),
+            24 * 3600
+        );
+
+        // Timer jitter or suspend overshoot past target_dt immediately triggers (never rolls to tomorrow)
+        let after_target = target_same + chrono::Duration::milliseconds(50);
+        assert!(remaining_until(after_target, target_same).is_none());
+    }
+
+    #[test]
+    fn logger_rotates_file_above_max_bytes() {
+        let dir = std::env::temp_dir().join(format!("ts_log_rot_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("test.log");
+        let prev_path = dir.join("test.log.prev");
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&prev_path);
+
+        let mut logger = Logger::new(Some(&log_path));
+        let big = "x".repeat(600 * 1024);
+        logger.info(&big);
+        assert!(!prev_path.exists());
+        // Next write detects size > MAX_LOG_BYTES and rotates into test.log.prev
+        logger.info("after rotation");
+        assert!(prev_path.exists());
+        let new_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(new_contents.contains("after rotation"));
+        drop(logger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

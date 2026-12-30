@@ -644,7 +644,9 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
 #[cfg(target_os = "macos")]
 fn macos_plist_path(task_name: &str) -> Result<std::path::PathBuf> {
     let label = macos_launchd_label(task_name)?;
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow!("HOME is not set"))?;
     Ok(std::path::PathBuf::from(home)
         .join("Library")
         .join("LaunchAgents")
@@ -789,7 +791,9 @@ fn systemd_user_dir() -> Result<std::path::PathBuf> {
     {
         return Ok(std::path::PathBuf::from(xdg).join("systemd").join("user"));
     }
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow!("HOME is not set"))?;
     Ok(std::path::PathBuf::from(home)
         .join(".config")
         .join("systemd")
@@ -843,9 +847,11 @@ fn write_user_crontab(contents: &str) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .context("Failed to execute crontab -")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(contents.as_bytes())?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(contents.as_bytes())
+    } else {
+        Ok(())
+    };
     let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(anyhow!(
@@ -853,6 +859,7 @@ fn write_user_crontab(contents: &str) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    write_res?;
     Ok(())
 }
 

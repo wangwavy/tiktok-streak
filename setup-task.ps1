@@ -10,9 +10,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exePath = Join-Path $repoDir "target\release\tiktok-streak.exe"
+$exePath = Join-Path $repoDir "tiktok-streak.exe"
 if (-not (Test-Path $exePath)) {
-    throw "Release binary not found at $exePath. Run 'cargo build --release' first."
+    $exePath = Join-Path $repoDir "target\release\tiktok-streak.exe"
+}
+if (-not (Test-Path $exePath)) {
+    throw "Release binary not found next to setup-task.ps1 or at target\release\tiktok-streak.exe. Run 'cargo build --release' first."
 }
 
 if ($Remove) {

@@ -270,6 +270,83 @@ impl CdpConn {
         .with_context(|| format!("CDP timeout waiting for {method}"))?
     }
 
+    /// Sends multiple CDP requests back-to-back in one WebSocket flush (1 RTT instead of N)
+    /// and returns results in the exact order of `calls`.
+    pub async fn call_batch(
+        &mut self,
+        calls: &[(&str, Value)],
+        wait: Duration,
+    ) -> Result<Vec<Value>> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut expected = std::collections::HashMap::with_capacity(calls.len());
+        for (idx, (method, params)) in calls.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let req = json!({
+                "id": id,
+                "method": method,
+                "params": params
+            });
+            timeout(
+                Duration::from_secs(5),
+                self.ws.feed(Message::Text(req.to_string().into())),
+            )
+            .await
+            .with_context(|| format!("CDP feed timeout for {method}"))?
+            .with_context(|| format!("CDP feed failed for {method}"))?;
+            expected.insert(id, (idx, *method));
+        }
+        timeout(Duration::from_secs(5), self.ws.flush())
+            .await
+            .context("CDP batch flush timeout")?
+            .context("CDP batch flush failed")?;
+
+        let mut results: Vec<Option<Value>> = vec![None; calls.len()];
+        let mut remaining = calls.len();
+
+        timeout(wait, async {
+            while remaining > 0 {
+                let Some(frame) = self.ws.next().await else {
+                    return Err(anyhow!("CDP WebSocket closed during batched call"));
+                };
+                let msg = frame.context("CDP read failed during batched call")?;
+                let txt = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => {
+                        return Err(anyhow!("CDP WebSocket closed during batched call"));
+                    }
+                    _ => continue,
+                };
+                let Ok(header) = serde_json::from_str::<CdpIdHeader>(&txt) else {
+                    continue;
+                };
+                let Some(id) = header.id else {
+                    continue;
+                };
+                let Some((idx, method)) = expected.remove(&id) else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&txt)
+                    .with_context(|| format!("Invalid JSON in CDP response for {method}"))?;
+                if let Some(err) = v.get("error") {
+                    return Err(anyhow!("CDP error in {method}: {err}"));
+                }
+                results[idx] = Some(v.get("result").cloned().unwrap_or(Value::Null));
+                remaining -= 1;
+            }
+            Ok(())
+        })
+        .await
+        .context("CDP timeout waiting for batched call")??;
+
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or(Value::Null))
+            .collect())
+    }
+
     pub async fn close(&mut self) {
         let _ = timeout(Duration::from_secs(1), self.ws.close(None)).await;
     }
@@ -311,6 +388,15 @@ impl BrowserSession {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-background-networking")
+            .arg("--disable-background-timer-throttling")
+            .arg("--disable-renderer-backgrounding")
+            .arg("--disable-backgrounding-occluded-windows")
+            .arg("--disable-breakpad")
+            .arg("--disable-crash-reporter")
+            .arg("--disable-domain-reliability")
+            .arg("--disable-client-side-phishing-detection")
+            .arg("--disable-hang-monitor")
+            .arg("--no-pings")
             .arg("--disable-component-update")
             .arg("--disable-default-apps")
             .arg("--disable-extensions")
@@ -329,7 +415,9 @@ impl BrowserSession {
 
         #[cfg(target_os = "linux")]
         if linux_needs_no_sandbox() {
-            cmd.arg("--no-sandbox").arg("--disable-dev-shm-usage");
+            cmd.arg("--no-sandbox")
+                .arg("--disable-dev-shm-usage")
+                .arg("--password-store=basic");
         }
 
         #[cfg(unix)]
@@ -349,7 +437,11 @@ impl BrowserSession {
             Err(err) => {
                 #[cfg(unix)]
                 if let Some(pg) = pgroup.as_mut() {
-                    pg.kill_group();
+                    if child.id().is_some() {
+                        pg.kill_group();
+                    } else {
+                        pg.disarm();
+                    }
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -362,7 +454,11 @@ impl BrowserSession {
             Err(err) => {
                 #[cfg(unix)]
                 if let Some(pg) = pgroup.as_mut() {
-                    pg.kill_group();
+                    if child.id().is_some() {
+                        pg.kill_group();
+                    } else {
+                        pg.disarm();
+                    }
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -380,51 +476,42 @@ impl BrowserSession {
             exited: false,
         };
 
-        // Enforce 1920x1080 CSS viewport so TikTok renders its full desktop layout reliably.
-        let _ = session
-            .conn
-            .call(
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": 1920,
-                    "height": 1080,
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }),
-            )
-            .await;
-
-        // Only enable Network domain (with zero body buffering) when asset blocking is requested.
+        // Pipeline viewport setup + optional zero-buffer asset blocking in 1 single WebSocket RTT.
         // Page.enable and Runtime.enable are intentionally omitted to avoid unsolicited event flooding.
+        let mut init_calls: Vec<(&str, Value)> = vec![(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": 1920,
+                "height": 1080,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )];
         if block_media {
-            let _ = session.enable_asset_blocking().await;
-        }
-
-        Ok(session)
-    }
-
-    async fn enable_asset_blocking(&mut self) -> Result<()> {
-        self.conn
-            .call(
+            init_calls.push((
                 "Network.enable",
                 json!({
                     "maxTotalBufferSize": 0,
                     "maxResourceBufferSize": 0,
                     "maxPostDataSize": 0
                 }),
-            )
-            .await?;
-        self.conn
-            .call(
+            ));
+            init_calls.push((
                 "Network.setBlockedURLs",
                 json!({
                     "urls": [
                         "*.mp4",
                         "*.m4v",
                         "*.webm",
+                        "*.mp3",
+                        "*.ogg",
+                        "*.wav",
                         "*.woff",
                         "*.woff2",
                         "*.ttf",
+                        "*.otf",
+                        "*.eot",
+                        "*.ico",
                         "*.jpg",
                         "*.jpeg",
                         "*.png",
@@ -434,12 +521,20 @@ impl BrowserSession {
                         "*.heic",
                         "*webcast.tiktok.com*",
                         "*mcs*.tiktok.com*",
-                        "*mon*.tiktok.com*"
+                        "*mon*.tiktok.com*",
+                        "*analytics.tiktok.com*",
+                        "*doubleclick.net*",
+                        "*googlesyndication.com*"
                     ]
                 }),
-            )
-            .await?;
-        Ok(())
+            ));
+        }
+        let _ = session
+            .conn
+            .call_batch(&init_calls, Duration::from_secs(10))
+            .await;
+
+        Ok(session)
     }
 
     pub async fn navigate(&mut self, url: &str) -> Result<()> {
@@ -524,7 +619,15 @@ impl BrowserSession {
     }
 
     pub fn is_browser_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.exited = true;
+            #[cfg(unix)]
+            if let Some(pg) = self.pgroup.as_mut() {
+                pg.disarm();
+            }
+            return true;
+        }
+        false
     }
 
     /// Closes Chrome gracefully. Pass `wait_for_flush = true` after `login` so newly written
@@ -735,7 +838,7 @@ async fn wait_for_page_ws_url(port: u16, child: &mut Child) -> Result<String> {
             }
             return Err(anyhow!("Rejected non-loopback CDP WebSocket URL: {ws}"));
         }
-        sleep(Duration::from_millis(25)).await;
+        sleep(Duration::from_millis(10)).await;
     }
 
     Err(anyhow!(
@@ -988,5 +1091,103 @@ mod tests {
         });
         assert!(fetch_local_json_list(err_port).await.is_err());
         s2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cdp_conn_call_batch_preserves_order_and_ignores_events() {
+        let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            // Read 2 pipelined requests, then answer out of order (id2 first, then event, then id1)
+            let req1: Value = match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => serde_json::from_str(&t).unwrap(),
+                _ => panic!("expected text"),
+            };
+            let req2: Value = match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => serde_json::from_str(&t).unwrap(),
+                _ => panic!("expected text"),
+            };
+            let id1 = req1["id"].as_u64().unwrap();
+            let id2 = req2["id"].as_u64().unwrap();
+
+            ws.send(Message::Text(
+                json!({"id": id2, "result": {"step": "second"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"method": "Network.loadingFinished", "params": {}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"id": id1, "result": {"step": "first"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let mut conn = CdpConn::connect(&format!("ws://{addr}")).await.unwrap();
+        assert!(
+            conn.call_batch(&[], Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let res = conn
+            .call_batch(
+                &[
+                    ("Emulation.setDeviceMetricsOverride", json!({})),
+                    ("Network.enable", json!({})),
+                ],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0]["step"], "first");
+        assert_eq!(res[1]["step"], "second");
+
+        conn.close().await;
+        server.await.unwrap();
+
+        // Error and mid-batch disconnect cases
+        let err_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_server = tokio::spawn(async move {
+            let (stream, _) = err_listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let req: Value = serde_json::from_str(&t).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let _ = ws
+                    .send(Message::Text(
+                        json!({"id": id, "error": {"code": -32000, "message": "denied"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+            }
+        });
+        let mut err_conn = CdpConn::connect(&format!("ws://{err_addr}")).await.unwrap();
+        assert!(
+            err_conn
+                .call_batch(&[("Network.enable", json!({}))], Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        err_conn.close().await;
+        err_server.await.unwrap();
     }
 }
