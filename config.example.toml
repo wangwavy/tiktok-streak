@@ -1,0 +1,34 @@
+# Copy this file to `config.toml` (or use `tiktok-streak add @handle` / `tiktok-streak add --group "Name"`).
+# Targets use immutable TikTok IDs so friend handle or nickname changes never break your streaks.
+
+message = "🔥"
+randomize = false
+random_messages = ["🔥"]
+# Optional: override browser binary if Chrome/Edge auto-detection fails
+# browser_path = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+# Optional: Discord or ntfy HTTPS webhook URL for failure notifications
+webhook_url = ""
+notify_on_success = false
+
+[schedule]
+# Automatically registers & keeps a Windows Scheduled Task in sync on login/run
+enabled = true
+# 24-hour local time (default "00:00" = 12:00 AM)
+time = "00:00"
+# Also run on first boot/logon (after 45s network delay) if today's run was missed
+run_on_boot = true
+# Set true to wake a sleeping PC for the scheduled time
+wake_to_run = false
+task_name = "TikTokStreak"
+
+[[targets]]
+label = "Example Friend (@handle)"
+user_id = "1234567890123456789"
+conversation_id = "0:1:1111111111111111111:1234567890123456789"
+enabled = true
+
+[[targets]]
+label = "Example Group"
+conversation_id = "9876543210987654321"
+is_group = true
+enabled = true
