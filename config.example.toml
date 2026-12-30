@@ -1,0 +1,58 @@
+# Copy this file to `config.toml`, or run `tiktok-streak config init` / `tiktok-streak add @handle`.
+# Targets lock onto permanent TikTok IDs so friend handle or nickname changes never break your streaks.
+
+message = "🔥"
+randomize = false
+random_messages = ["🔥"]
+
+[schedule]
+# Auto-registers and updates the Windows Scheduled Task on login/run
+enabled = true
+# 24-hour local time (default "00:00" = 12:00 AM)
+time = "00:00"
+# Also run on first boot/logon if today's streaks were missed
+run_on_boot = true
+# Seconds to wait after logon so Wi-Fi/Ethernet comes up
+boot_delay_secs = 45
+# Task Scheduler failure retries (e.g. slow network on wake)
+retry_count = 3
+retry_interval_mins = 2
+wake_to_run = false
+task_name = "TikTokStreak"
+
+[behavior]
+headless = true
+block_media = true
+verify_delivery = true
+# Shared post-batch settle window (ms) before verifying bubbles for red (!) failures
+settle_ms = 1000
+# Inter-target pacing gap (ms) inside the pipelined batch (0 = max speed)
+pacing_ms = 0
+max_retries = 2
+run_timeout_secs = 180
+# Optional: override Chrome/Edge/Brave binary path
+# browser_path = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+
+[notifications]
+# Optional HTTPS Discord, Slack, or ntfy webhook URL
+webhook_url = ""
+notify_on_success = false
+notify_on_failure = true
+# Optional prefix on failure alerts (e.g. Discord "<@123456789>")
+mention = ""
+
+[[targets]]
+label = "Example Friend (@handle)"
+user_id = "1234567890123456789"
+conversation_id = "0:1:1111111111111111111:1234567890123456789"
+enabled = true
+# Optional per-target overrides:
+# message = "custom streak message 🔥"
+# days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+# priority = 0
+
+[[targets]]
+label = "Example Group"
+conversation_id = "9876543210987654321"
+is_group = true
+enabled = true
