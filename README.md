@@ -46,7 +46,7 @@ On Windows PowerShell, use `.\target\release\tiktok-streak.exe` in place of `./t
 
 ## Docker / 24/7 VPS deployment
 
-You can sign in once on your desktop (Windows, macOS, or Linux), then copy `config.toml` and `.profile/` into `./data/` on a Linux server or Raspberry Pi so streaks run 24/7 even when your PC is off:
+Chromium encrypts saved cookies using OS-bound keys (Windows DPAPI, macOS Keychain), so a `.profile/` folder created on Windows or macOS cannot be decrypted inside Linux Docker. To run inside Docker on a Linux server or Raspberry Pi, sign in once on Linux (with `TIKTOK_STREAK_NO_SANDBOX=1` or `--password-store=basic` over X11/VNC) and place your `config.toml` and Linux `.profile/` inside `./data/`:
 
 ```bash
 mkdir -p data
@@ -74,14 +74,14 @@ Measured on Windows 11 with Chrome 159 against 8 real targets (7 DMs and 1 group
 
 | Metric | Original fork (`Jon2G/TiktokStreakSaver`) | TikTokStreak (latest) |
 | --- | --- | --- |
-| Platform and runtime | Android/iOS MAUI app (no headless desktop runner; Node Playwright desktop flow ~240 s for 8 targets) | Single native Rust binary (~3.5 MB) for Windows, macOS, Linux, and Docker |
-| Full 8-target headless run | ~240 s (30.0 s/target in desktop Playwright port) | 10.43 s (1.30 s/target, ~23x faster) |
-| Daily skip (already sent) | ~1,800 ms | 47 ms (~38x faster) |
-| Session check (`status`) | ~2,500 ms | 947 ms (~2.6x faster) |
+| Platform and runtime | Android/iOS MAUI app (no headless desktop runner; Node Playwright desktop flow ~240 s for 8 targets) | Single native Rust binary (3.56 MB) for Windows, macOS, Linux, and Docker |
+| Full 8-target headless run | ~240 s (30.0 s/target in desktop Playwright port) | ~10.4 to 11.0 s (1.30 to 1.37 s/target, ~22x faster) |
+| Daily skip (already sent) | ~1,800 ms | 41 ms (~44x faster) |
+| Session check (`status`) | ~2,500 ms | 948 ms (~2.6x faster) |
 | Target matching | Display name / `@handle` | Immutable `user_id` and `conversation_id` (DMs + groups) |
 | Scheduling | Mobile only | Native Windows Task Scheduler, macOS `launchd`, Linux `systemd`/`cron`, and `daemon` |
 
-Inside a live 8-target run, Chrome launches in ~682 ms, inbox hydration takes ~2.7 s, warm per-chat dispatch takes 276 to 498 ms, overlapped verification takes 99 to 286 ms per chat with 0 ms idle settle wait, and browser shutdown finishes in ~227 ms with 0 orphan processes.
+Inside a live 8-target run, Chrome launches in ~649 ms, inbox hydration takes ~2.7 s, warm per-chat dispatch takes 340 to 486 ms, overlapped verification takes 144 to 294 ms per chat with 0 ms idle settle wait, and browser shutdown finishes in ~271 ms with 0 orphan processes.
 
 ## Managing friends, groups, and sessions
 
