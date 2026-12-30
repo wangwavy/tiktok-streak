@@ -11,12 +11,25 @@
 <div id="pane"></div>
 <script>
   let nextId = 7000000000000000100n;
-  const newId = () => String(nextId++);
+  let nextUuid = 1;
+  const newId = (fiberUuid) => fiberUuid
+    ? `8bd73479-9c7d-45bf-87b2-${String(nextUuid++).padStart(12, '0')}`
+    : String(nextId++);
   const chats = {};
   let open = null;
 
+  const attachMockFiber = (el, uuid) => {
+    // Mirrors live TikTok Web: clientId on memoizedProps at depth 7-10, React key at depth 10.
+    let node = { key: uuid, memoizedProps: { clientId: uuid }, return: null }; // d=10
+    for (let d = 9; d >= 0; d--) {
+      const memoizedProps = (d === 7 || d === 8) ? { clientId: uuid } : {};
+      node = { key: null, memoizedProps, return: node };
+    }
+    el['__reactFiber$mock'] = node;
+  };
+
   const addMessage = (cid, text, mine = true, extra = {}) =>
-    chats[cid].messages.push({ id: newId(), text, mine, ...extra });
+    chats[cid].messages.push({ id: newId(chats[cid].fiberUuid), text, mine, ...extra });
 
   // behaviour: what pressing send does in this chat (see `send` below)
   const addChat = (cid, nick, opts = {}) => {
@@ -24,20 +37,27 @@
     if (!opts.empty) { addMessage(cid, '🔥'); addMessage(cid, 'hey', false); addMessage(cid, '🔥'); }
     const row = document.createElement('div');
     row.dataset.conversationId = cid;
-    row.innerHTML = '<div data-e2e="dm-new-conversation-item"><span data-e2e="dm-new-conversation-nickname"></span></div>';
+    row.innerHTML = '<div data-e2e="dm-new-conversation-item"><span data-e2e="dm-new-conversation-nickname"></span><small class="preview"></small></div>';
     row.querySelector('span').textContent = nick;
+    if (opts.preview) row.querySelector('.preview').textContent = opts.preview;
     row.onclick = () => { if (open !== cid) setTimeout(() => show(cid), chats[cid].openDelay || 20); };
     document.getElementById('side').append(row);
   };
 
   const renderList = () => {
     const list = document.querySelector('[data-e2e="dm-new-message-list"]');
-    const have = new Set([...list.children].map((el) => el.dataset.messageId));
-    for (const m of chats[open].messages) {
+    const chat = chats[open];
+    const have = new Set([...list.children].map((el) => el._mockId));
+    for (const m of chat.messages) {
       if (have.has(m.id)) continue;
       const el = document.createElement('div');
       el.dataset.e2e = 'dm-new-chat-item';
-      el.dataset.messageId = m.id;
+      el._mockId = m.id;
+      if (chat.fiberUuid) {
+        attachMockFiber(el, m.id);
+      } else {
+        el.dataset.messageId = m.id;
+      }
       if (m.mine) el.className = 'mine';
       const bubble = document.createElement('span');
       bubble.innerText = m.text;

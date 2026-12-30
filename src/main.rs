@@ -1751,9 +1751,18 @@ impl<'a> SendLedger<'a> {
     }
 
     /// The message was seen in the chat.
-    fn confirmed(&mut self, target: &Target) -> Result<()> {
-        if let Some(rec) = self.state.sent.get_mut(&target.state_key()) {
-            rec.confirmed = true;
+    fn confirmed(&mut self, target: &Target, message: &str) -> Result<()> {
+        let key = target.state_key();
+        if let Some(rec) = self.state.sent.get_mut(&key) {
+            if rec.confirmed {
+                // `--force` resend of a target already confirmed today: refresh timestamp & message.
+                let (date, time) = local_now_parts();
+                rec.date = date;
+                rec.time = time;
+                rec.message = message.to_string();
+            } else {
+                rec.confirmed = true;
+            }
             rec.anchors.clear();
         }
         save_state(self.path, self.state)
@@ -1767,6 +1776,13 @@ impl<'a> SendLedger<'a> {
             .filter(|rec| !rec.confirmed)
             .map(|rec| rec.label.as_str())
             .collect()
+    }
+
+    /// Whether this specific target was sent in this run and is still unconfirmed.
+    fn is_unconfirmed(&self, target: &Target) -> bool {
+        let key = target.state_key();
+        self.before.contains_key(&key)
+            && self.state.sent.get(&key).is_some_and(|rec| !rec.confirmed)
     }
 
     /// The message certainly did not go out, so the target is due again.
@@ -2031,7 +2047,7 @@ async fn execute_run(
                         } else {
                             log.info(&format!("  [OK] Sent \"{msg}\" -> {}", target.label));
                         }
-                        ledger.confirmed(target)?;
+                        ledger.confirmed(target, msg)?;
                     }
                     "unconfirmed" => {
                         let err = unconfirmed_note(&item.error);
@@ -2105,7 +2121,7 @@ async fn execute_run(
                             "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
                             target.label
                         ));
-                        ledger.confirmed(target)?;
+                        ledger.confirmed(target, msg)?;
                     }
                     Ok((d_out, v_opt)) => {
                         let unconfirmed =
@@ -2134,7 +2150,7 @@ async fn execute_run(
                     }
                     Err(err) => {
                         let mut msg_err = format!("{err:#}");
-                        if ledger.unconfirmed().contains(&target.label.as_str()) {
+                        if ledger.is_unconfirmed(target) {
                             msg_err = unconfirmed_note(&msg_err);
                         }
                         log.error(&format!("  [FAIL] {}: {msg_err}", target.label));
@@ -2504,9 +2520,14 @@ mod tests {
         assert_eq!(on_disk.sent.len(), 3);
         assert!(on_disk.sent.values().all(|r| !r.confirmed));
 
-        ledger.confirmed(sent).unwrap();
+        ledger.confirmed(sent, "🔥").unwrap();
         ledger.not_sent(rejected).unwrap();
         assert_eq!(ledger.unconfirmed(), ["Duplicate"]);
+        assert!(ledger.is_unconfirmed(pending));
+        // A different target sharing the same label is not reported as unconfirmed
+        let mut same_label_other = pending.clone();
+        same_label_other.conversation_id = Some("0:1:999:999".into());
+        assert!(!ledger.is_unconfirmed(&same_label_other));
 
         let state = load_state(&path).unwrap();
         assert!(state.sent[&sent.state_key()].confirmed);
@@ -2537,12 +2558,15 @@ mod tests {
         ledger.not_sent(target).unwrap();
         assert_eq!(ledger.state.sent["cid:0:1:1:111"].date, "2026-01-01");
 
-        // An unconfirmed `--force` resend leaves today's confirmed record alone
+        // An unconfirmed `--force` resend leaves today's confirmed record alone; confirming updates it
         ledger.sending(target, "🔥", vec![]).unwrap();
-        ledger.confirmed(target).unwrap();
+        ledger.confirmed(target, "🔥").unwrap();
         ledger.sending(target, "again", vec![]).unwrap();
         assert!(ledger.unconfirmed().is_empty());
         assert!(ledger.state.sent["cid:0:1:1:111"].confirmed);
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "🔥");
+        ledger.confirmed(target, "again").unwrap();
+        assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "again");
 
         // No click without a record on disk
         let mut ledger = SendLedger::new(&mut state, Path::new("/no/such/dir/state.json"));

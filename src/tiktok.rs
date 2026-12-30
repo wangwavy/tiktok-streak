@@ -316,7 +316,9 @@ const findMsgList = () =>
     document.querySelector('[data-e2e="dm-new-message-list"]') ||
     document.querySelector('[data-e2e="message-list"]');
 
-// Extracts a stable per-message identity key from React fiber or DOM attributes
+// Extracts a stable per-message identity key from DOM attributes or React fiber.
+// Live TikTok Web renders no `data-message-id` attribute and stores the persistent message UUID
+// on the React fiber around depth 7-10 (`memoizedProps.clientId` / `fiber.key`).
 const getItemKey = (el) => {
     if (!el) return '';
     const domId = el.getAttribute('data-message-id') || el.getAttribute('data-msg-id') || el.id;
@@ -324,12 +326,20 @@ const getItemKey = (el) => {
     const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
     if (fk) {
         let cur = el[fk];
-        for (let d = 0; d < 6 && cur; d++) {
-            if (cur.key !== null && cur.key !== undefined && String(cur.key).length > 0) {
-                return `rk:${cur.key}`;
+        let fallbackKey = '';
+        for (let d = 0; d < 14 && cur; d++) {
+            const p = cur.memoizedProps;
+            if (p && typeof p === 'object') {
+                const pid = p.clientId || p.serverId || p.messageId || p.msgId;
+                if (typeof pid === 'string' && pid.length > 0) return `rk:${pid}`;
+                if (typeof pid === 'number' && Number.isFinite(pid)) return `rk:${pid}`;
+            }
+            if (!fallbackKey && cur.key !== null && cur.key !== undefined && String(cur.key).length > 0) {
+                fallbackKey = `rk:${cur.key}`;
             }
             cur = cur.return;
         }
+        if (fallbackKey) return fallbackKey;
     }
     return '';
 };
@@ -391,8 +401,9 @@ const getNewItemsSince = (list, baseline) => {
     return [];
 };
 
-// Only keys that hold a long server-side message ID still mean the same message after a page reload
-const stableAnchors = (baseline) => (baseline.lastKeys || []).filter(k => /\d{15,}/.test(k));
+// Only keys that hold a long numeric ID or persistent UUID still mean the same message after reload
+const STABLE_ID_RE = /\d{15,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const stableAnchors = (baseline) => (baseline.lastKeys || []).filter(k => STABLE_ID_RE.test(k));
 
 // Our own messages sit on the right half of the chat
 const isOwnMessage = (item, list, snippet, multiline) => {
@@ -878,8 +889,11 @@ pub async fn run_sidebar_batch(
                 const prevNick = prevHeader.split('|')[0] || '';
                 const prevItems = [...(findMsgList()?.querySelectorAll('[data-e2e="dm-new-chat-item"]') || [])];
                 const prevLastNode = prevItems.length > 0 ? prevItems[prevItems.length - 1] : null;
-                const nickEl = wrap.querySelector('[data-e2e="dm-new-conversation-nickname"], [class*="InfoNickname"], [class*="Nickname"]');
-                const rowNick = (nickEl?.textContent || '').trim() || ((wrap.innerText || '').split('\n')[0] || '').trim();
+                const readRowNick = (r) => {{
+                    const el = r.querySelector('[data-e2e="dm-new-conversation-nickname"], [class*="InfoNickname"], [class*="Nickname"]');
+                    return (el?.textContent || '').trim() || ((r.innerText || '').split('\n')[0] || '').trim();
+                }};
+                const rowNick = readRowNick(wrap);
                 const selectedOther = (() => {{
                     const sel = document.querySelector('[data-conversation-id][aria-selected="true"], [data-conversation-id]:has([aria-selected="true"])');
                     const sc = sel ? sel.getAttribute('data-conversation-id') : '';
@@ -920,17 +934,21 @@ pub async fn run_sidebar_batch(
                 }}
                 clickable.click();
 
-                // A matching nickname alone may be a different friend with the same name, so give the
-                // pane time to change before treating the chat that was already open as the right one.
+                // A matching nickname alone may be a different friend with the same name, so compare
+                // only sibling row nicknames (never message previews). When this is the top row and
+                // no sibling shares its nickname, avoid stalling 1.5s on an already-open chat.
                 const twin = autoOpenedMatch && [...document.querySelectorAll('[data-conversation-id]')].some(
                     r => r !== wrap && r.getAttribute('data-conversation-id') !== cid &&
-                        (r.innerText || '').toLowerCase().includes(rowNick.toLowerCase())
+                        readRowNick(r).toLowerCase() === rowNick.toLowerCase()
                 );
+                const isFirstRow = document.querySelector('[data-conversation-id]') === wrap;
                 const paneChanged = () =>
                     readHeader() !== prevHeader || !!(prevLastNode && !prevLastNode.isConnected);
                 const alreadyActive =
                     knownActive ||
-                    (autoOpenedMatch && !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500)));
+                    (autoOpenedMatch &&
+                        ((isFirstRow && !twin) ||
+                            !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500))));
 
                 const switchBudget = Math.max(400, Math.min(6000, maxWaitMs));
                 const switched = await waitUntil(document.body, () => {{
@@ -1488,13 +1506,7 @@ pub async fn send_dm_via_uid_fallback(
             .get("anchors")
             .and_then(|x| serde_json::from_value(x.clone()).ok())
             .unwrap_or_default();
-        // A retry of this very send looks for it first
-        recheck = Some(Recheck {
-            message: message.to_string(),
-            anchors: Vec::clone(&anchors),
-        })
-        .filter(|r| !r.anchors.is_empty());
-        on_sending(anchors)?;
+        on_sending(anchors.clone())?;
 
         let msg_json = serde_json::to_string(message)?;
         let verify_flag = if verify_delivery { "true" } else { "false" };
@@ -1502,18 +1514,19 @@ pub async fn send_dm_via_uid_fallback(
             r#"(async () => {{
                 {SHARED_DOM_HELPERS}
                 if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
-                    return {{ submitted: false, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
+                    return {{ submitted: false, clicked: false, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
                 }}
-                const res = await pasteAndSubmit({msg_json});
-                if (!res.ok) return {{ submitted: false, auth_required: false, terminal: !!res.terminal, error: res.error || 'Dispatch failed', verified: false }};
+                let clicked = false;
+                const res = await pasteAndSubmit({msg_json}, () => {{ clicked = true; }});
+                if (!res.ok) return {{ submitted: false, clicked, auth_required: false, terminal: !!res.terminal, error: res.error || 'Dispatch failed', verified: false }};
                 await sleep({settle_ms});
-                if (!{verify_flag}) return {{ submitted: true, auth_required: false, terminal: true, error: '', verified: true }};
+                if (!{verify_flag}) return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: '', verified: true }};
                 if ((window.location.href || '').toLowerCase().includes('tiktok.com/login') || hasVisibleCaptcha()) {{
-                    return {{ submitted: true, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
+                    return {{ submitted: true, clicked: true, auth_required: true, terminal: true, error: 'TikTok auth or CAPTCHA required', verified: false }};
                 }}
                 const v = await waitAndVerifyCurrentChat({msg_json}, res.baseline || {{ count: 0, lastKey: '', lastKeys: [], sig: '' }}, res.sentKey || '', 1200);
                 // Once submitted, never retry-send to avoid duplicate messages
-                return {{ submitted: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok, rejected: !v.ok && v.terminal }};
+                return {{ submitted: true, clicked: true, auth_required: false, terminal: true, error: v.error || '', verified: v.ok, rejected: !v.ok && v.terminal }};
             }})()"#
         );
 
@@ -1525,6 +1538,17 @@ pub async fn send_dm_via_uid_fallback(
             .get("submitted")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let clicked = v.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
+        // If send was clicked and this attempt still retries, recheck first even if anchors are empty
+        // (empty anchors safely return 'unknown' instead of blindly resending).
+        if clicked {
+            recheck = Some(Recheck {
+                message: message.to_string(),
+                anchors,
+            });
+        } else {
+            recheck = None;
+        }
         let auth_required = v
             .get("auth_required")
             .and_then(|x| x.as_bool())
@@ -1983,6 +2007,81 @@ mod tests {
         assert_eq!(statuses(&res), ["ok"]);
         assert_eq!(mock.sends(ALICE).await, 0);
         assert_eq!(mock.sends(BOB).await, 1);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn fiber_uuid_anchors_work_without_dom_message_ids() {
+        // Mirrors live TikTok Web: no data-message-id attribute, UUIDs stored at React fiber depth 7-10
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice', {{ fiberUuid: true }}); \
+             addChat('{BOB}', 'Bob', {{ fiberUuid: true }}); \
+             addChat('{CARA}', 'Cara', {{ fiberUuid: true }})"
+        );
+        let Some(mut mock) = Mock::open("fiber_uuid", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock.send(&[(ALICE, None)], 90).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(sending.len(), 1);
+        assert_eq!(sending[0].1.len(), 3);
+        assert!(sending[0].1.iter().all(|k| k.starts_with("rk:")));
+
+        // Simulate unconfirmed earlier sends with UUID anchors across Alice (present), Bob (absent), Cara (friend's 🔥)
+        let js = format!(
+            "addMessage('{ALICE}', '🔥'); \
+             addMessage('{BOB}', 'hey', false); \
+             addMessage('{CARA}', '🔥', false); true"
+        );
+        mock.browser.eval_json(&js).await.unwrap();
+        let mut anchors = Vec::new();
+        for cid in [ALICE, BOB, CARA] {
+            let q = format!("'rk:' + chats['{cid}'].messages[2].id");
+            let v = mock.browser.eval_json(&q).await.unwrap();
+            anchors.push(v.as_str().unwrap().to_string());
+        }
+        let mk = |a: &str| {
+            Some(Recheck {
+                message: "🔥".into(),
+                anchors: vec![a.to_string()],
+            })
+        };
+        let (res, sending) = mock
+            .send(
+                &[
+                    (ALICE, mk(&anchors[0])),
+                    (BOB, mk(&anchors[1])),
+                    (CARA, mk(&anchors[2])),
+                ],
+                90,
+            )
+            .await;
+        assert_eq!(statuses(&res), ["ok", "ok", "unconfirmed"]);
+        assert_eq!(sending.len(), 1);
+        assert_eq!(mock.sends(ALICE).await, 1); // only the first send, recheck did not resend
+        assert_eq!(mock.sends(BOB).await, 1);
+        assert_eq!(mock.sends(CARA).await, 0);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn first_row_auto_open_ignores_nickname_in_other_chat_preview() {
+        let setup = format!(
+            "addChat('{ALICE}', 'P GROUP'); \
+             addChat('{BOB}', 'Bob', {{ preview: 'see you in P GROUP later' }}); \
+             show('{ALICE}')"
+        );
+        let Some(mut mock) = Mock::open("preview_twin", &setup).await else {
+            return;
+        };
+        let t0 = Instant::now();
+        let (res, _) = mock.send(&[(ALICE, None)], 90).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "should not stall 1.5s-5s when top row has no same-nickname sibling (took {:?})",
+            t0.elapsed()
+        );
         mock.close().await;
     }
 }
