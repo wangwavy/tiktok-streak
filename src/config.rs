@@ -852,7 +852,8 @@ pub fn normalize_dir_path(path: &Path) -> Result<PathBuf> {
     let abs = std::path::absolute(path)
         .with_context(|| format!("Failed to resolve path {}", path.display()))?;
     let s = abs.to_string_lossy();
-    let trimmed = if s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+    let min_root_len = if cfg!(windows) { 3 } else { 1 };
+    let trimmed = if s.len() > min_root_len && (s.ends_with('\\') || s.ends_with('/')) {
         s.trim_end_matches(['\\', '/'])
     } else {
         &s
@@ -1120,5 +1121,25 @@ mod tests {
         assert!(t.is_scheduled_for_weekday(Weekday::Mon));
         assert!(!t.is_scheduled_for_weekday(Weekday::Sun));
         assert!(parse_and_validate_days("funday").is_err());
+    }
+
+    #[test]
+    fn config_example_toml_parses_and_round_trips_atomically() {
+        let raw = include_str!("../config.example.toml");
+        let mut cfg: Config = toml::from_str(raw).expect("config.example.toml must parse");
+        cfg.normalize();
+        cfg.validate().expect("config.example.toml must validate");
+        assert_eq!(cfg.targets.len(), 2);
+
+        let dir = std::env::temp_dir().join(format!("ts_cfg_rt_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("config.toml");
+        save_config(&p, &cfg).unwrap();
+        let reloaded = load_config(&p).unwrap();
+        assert_eq!(reloaded.message, cfg.message);
+        assert_eq!(reloaded.schedule, cfg.schedule);
+        assert_eq!(reloaded.behavior, cfg.behavior);
+        assert_eq!(reloaded.targets.len(), cfg.targets.len());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

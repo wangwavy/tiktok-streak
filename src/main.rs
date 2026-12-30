@@ -116,10 +116,22 @@ enum Commands {
         /// TikTok handle (with or without @)
         handle: String,
     },
-    /// Manage the automatic Windows Scheduled Task (defaults to 00:00 + first-boot catch-up)
+    /// Manage the OS scheduled task (Windows Task Scheduler, macOS launchd, Linux systemd/cron)
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
+    },
+    /// Run a 24/7 built-in scheduler loop (ideal for Docker, VPS, or headless servers)
+    Daemon {
+        /// Skip the initial startup catch-up run (wait directly until next schedule.time)
+        #[arg(long)]
+        no_startup_run: bool,
+        /// Print detailed per-phase timing breakdown and chat logs
+        #[arg(short, long)]
+        verbose: bool,
+        /// Append run output into a log file (rotates automatically above 512 KiB)
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Send streak messages to all due targets (headless by default)
     Run {
@@ -167,37 +179,58 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum ScheduleAction {
-    /// Install or update the Windows Scheduled Task from config.toml [schedule]
+    /// Install or update the OS scheduled task from config.toml [schedule]
     Install,
-    /// Show current Windows Scheduled Task status
+    /// Show current OS scheduled task status
     Status,
-    /// Remove the Windows Scheduled Task
+    /// Remove the OS scheduled task
     Remove,
 }
 
 struct Logger {
+    path: Option<PathBuf>,
     file: Option<std::fs::File>,
 }
 
 impl Logger {
+    fn open_file(p: &Path) -> Option<std::fs::File> {
+        if let Ok(meta) = std::fs::metadata(p)
+            && meta.len() > MAX_LOG_BYTES
+        {
+            let backup = p.with_extension("log.prev");
+            let _ = std::fs::rename(p, backup);
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
+        let (date, time) = local_now_parts();
+        let _ = writeln!(f, "\n--- run {date} {time} ---");
+        Some(f)
+    }
+
     fn new(path: Option<&Path>) -> Self {
-        let file = path.and_then(|p| {
-            if let Ok(meta) = std::fs::metadata(p)
-                && meta.len() > MAX_LOG_BYTES
-            {
-                let backup = p.with_extension("log.prev");
-                let _ = std::fs::rename(p, backup);
-            }
-            let mut f = OpenOptions::new().create(true).append(true).open(p).ok()?;
-            let (date, time) = local_now_parts();
-            let _ = writeln!(f, "\n--- run {date} {time} ---");
-            Some(f)
-        });
-        Self { file }
+        let owned = path.map(Path::to_path_buf);
+        let file = owned.as_deref().and_then(Self::open_file);
+        Self { path: owned, file }
+    }
+
+    fn rotate_if_needed(&mut self) {
+        let Some(ref p) = self.path else {
+            return;
+        };
+        let needs_rotate = self
+            .file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+        if needs_rotate {
+            self.file = None;
+            self.file = Self::open_file(p);
+        }
     }
 
     fn info(&mut self, msg: &str) {
         println!("{msg}");
+        self.rotate_if_needed();
         if let Some(f) = &mut self.file {
             let _ = writeln!(f, "[{}] {msg}", local_time_now());
         }
@@ -205,6 +238,7 @@ impl Logger {
 
     fn error(&mut self, msg: &str) {
         eprintln!("{msg}");
+        self.rotate_if_needed();
         if let Some(f) = &mut self.file {
             let _ = writeln!(f, "[{}] ERROR: {msg}", local_time_now());
         }
@@ -525,15 +559,15 @@ async fn real_main() -> Result<ExitCode> {
                 }
                 println!("Updated existing target in config.toml: {updated_label}");
             } else {
-                println!(
-                    "Added {} (user_id={:?}, conversation_id={:?}) to {}",
-                    new_target.label,
-                    new_target.user_id,
-                    new_target.conversation_id,
-                    config_path.display()
-                );
+                let added_label = new_target.label.clone();
+                let added_uid = new_target.user_id.clone();
+                let added_cid = new_target.conversation_id.clone();
                 cfg.targets.push(new_target);
                 save_config(&config_path, &cfg)?;
+                println!(
+                    "Added {added_label} (user_id={added_uid:?}, conversation_id={added_cid:?}) to {}",
+                    config_path.display()
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -671,8 +705,9 @@ async fn real_main() -> Result<ExitCode> {
                     state.installed_task_name = Some(cfg.schedule.task_name.clone());
                     save_state(&state_path, &state)?;
                     println!(
-                        "Scheduled task '{}' installed (daily at {}, first-boot catch-up={} after {}s).",
+                        "Scheduled task '{}' installed on {} (daily at {}, first-boot catch-up={} after {}s).",
                         cfg.schedule.task_name,
+                        schedule::platform_scheduler_name(),
                         cfg.schedule.time,
                         cfg.schedule.run_on_boot,
                         cfg.schedule.boot_delay_secs
@@ -775,6 +810,7 @@ async fn real_main() -> Result<ExitCode> {
                 &mut log,
             );
 
+            let mut shutdown = ShutdownSignal::new();
             tokio::select! {
                 res = timeout(run_timeout, run_future) => {
                     match res {
@@ -793,11 +829,351 @@ async fn real_main() -> Result<ExitCode> {
                         }
                     }
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    log.error("Interrupted by Ctrl+C — shutting down cleanly.");
+                _ = shutdown.wait() => {
+                    log.error("Interrupted by shutdown signal — closing cleanly.");
                     Ok(ExitCode::FAILURE)
                 }
             }
+        }
+
+        Commands::Daemon {
+            no_startup_run,
+            verbose,
+            log_file,
+        } => {
+            cmd_daemon(
+                &base_dir,
+                &config_path,
+                &state_path,
+                &profile_dir,
+                no_startup_run,
+                verbose,
+                log_file.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+/// Persistent signal listener created once per command so SIGTERM is never lost between selects.
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        if s.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CycleOutcome {
+    Completed,
+    Failed,
+    Shutdown,
+}
+
+/// Computes the exact local `DateTime` of the next occurrence of `HH:MM:00` strictly after `now`.
+fn next_run_datetime(
+    now: chrono::DateTime<chrono::Local>,
+    hour: u8,
+    minute: u8,
+) -> chrono::DateTime<chrono::Local> {
+    use chrono::{Duration as ChronoDuration, LocalResult, NaiveTime, TimeZone};
+    let target_time =
+        NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0).unwrap_or(NaiveTime::MIN);
+
+    let resolve_day = |date: chrono::NaiveDate| -> Option<chrono::DateTime<chrono::Local>> {
+        let naive = date.and_time(target_time);
+        match chrono::Local.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => Some(dt),
+            LocalResult::Ambiguous(a, _) => Some(a),
+            LocalResult::None => {
+                // DST spring-forward gap: advance 1 hour so the run still happens that day
+                match chrono::Local.from_local_datetime(&(naive + ChronoDuration::hours(1))) {
+                    LocalResult::Single(dt) => Some(dt),
+                    LocalResult::Ambiguous(a, _) => Some(a),
+                    LocalResult::None => None,
+                }
+            }
+        }
+    };
+
+    let today = now.date_naive();
+    resolve_day(today)
+        .filter(|&dt| dt > now)
+        .or_else(|| resolve_day(today + ChronoDuration::days(1)))
+        .unwrap_or_else(|| now + ChronoDuration::hours(24))
+}
+
+/// Computes the remaining wall-clock duration until `target_dt`, returning `None` if already reached.
+fn remaining_until(
+    now: chrono::DateTime<chrono::Local>,
+    target_dt: chrono::DateTime<chrono::Local>,
+) -> Option<Duration> {
+    if now >= target_dt {
+        return None;
+    }
+    let millis = (target_dt - now).num_milliseconds().max(1) as u64;
+    Some(Duration::from_millis(millis))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_cycle(
+    base_dir: &Path,
+    config_path: &Path,
+    state_path: &Path,
+    profile_dir: &Path,
+    verbose: bool,
+    log: &mut Logger,
+    shutdown: &mut ShutdownSignal,
+) -> CycleOutcome {
+    log.rotate_if_needed();
+    let cfg = match load_config(config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            log.error(&format!("[DAEMON] Config error: {err:#}"));
+            return CycleOutcome::Failed;
+        }
+    };
+
+    let max_attempts = u32::from(cfg.schedule.retry_count) + 1;
+    let retry_wait = Duration::from_secs(u64::from(cfg.schedule.retry_interval_mins) * 60);
+
+    for attempt in 1..=max_attempts {
+        let _lock = match RunLock::acquire(base_dir) {
+            Ok(l) => l,
+            Err(LockError::AlreadyHeld) => {
+                log.info("[DAEMON] Another tiktok-streak process is active; skipping cycle.");
+                return CycleOutcome::Completed;
+            }
+            Err(LockError::Io(err)) => {
+                log.error(&format!("[DAEMON] Lock error: {err:#}"));
+                return CycleOutcome::Failed;
+            }
+        };
+
+        let mut state = match load_state(state_path) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("{err:#}");
+                log.error(&msg);
+                send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                return CycleOutcome::Failed;
+            }
+        };
+
+        let run_timeout = Duration::from_secs(cfg.behavior.run_timeout_secs);
+        let effective_headed = !cfg.behavior.headless;
+        let run_future = execute_run(
+            &cfg,
+            &mut state,
+            state_path,
+            profile_dir,
+            effective_headed,
+            false,
+            None,
+            None,
+            verbose,
+            log,
+        );
+
+        let outcome = tokio::select! {
+            res = timeout(run_timeout, run_future) => {
+                match res {
+                    Ok(Ok(code)) if code == ExitCode::SUCCESS => CycleOutcome::Completed,
+                    Ok(Ok(_)) => CycleOutcome::Failed,
+                    Ok(Err(err)) => {
+                        let msg = format!("Run failed: {err:#}");
+                        log.error(&msg);
+                        send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                        CycleOutcome::Failed
+                    }
+                    Err(_) => {
+                        let msg = format!("Run aborted after global timeout ({}s)", run_timeout.as_secs());
+                        log.error(&msg);
+                        send_webhook(&cfg, &format!("⚠️ TikTokStreak: {msg}"), true, log).await;
+                        CycleOutcome::Failed
+                    }
+                }
+            }
+            _ = shutdown.wait() => {
+                log.info("[DAEMON] Shutdown signal received during run.");
+                CycleOutcome::Shutdown
+            }
+        };
+
+        match outcome {
+            CycleOutcome::Completed | CycleOutcome::Shutdown => return outcome,
+            CycleOutcome::Failed => {}
+        }
+
+        if attempt < max_attempts {
+            log.info(&format!(
+                "[DAEMON] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
+                cfg.schedule.retry_interval_mins
+            ));
+            drop(_lock);
+            tokio::select! {
+                _ = sleep(retry_wait) => {}
+                _ = shutdown.wait() => {
+                    log.info("[DAEMON] Shutdown signal received during retry backoff.");
+                    return CycleOutcome::Shutdown;
+                }
+            }
+        }
+    }
+    CycleOutcome::Failed
+}
+
+async fn cmd_daemon(
+    base_dir: &Path,
+    config_path: &Path,
+    state_path: &Path,
+    profile_dir: &Path,
+    no_startup_run: bool,
+    verbose: bool,
+    log_file: Option<&Path>,
+) -> Result<ExitCode> {
+    let mut log = Logger::new(log_file);
+    let mut shutdown = ShutdownSignal::new();
+    let initial_cfg = load_config(config_path)?;
+    let mut last_valid_hhmm = initial_cfg.schedule.parse_hh_mm()?;
+
+    log.info(&format!(
+        "[DAEMON] Started (dir={}, schedule={}, run_on_boot={}).",
+        base_dir.display(),
+        initial_cfg.schedule.time,
+        initial_cfg.schedule.run_on_boot
+    ));
+
+    if !no_startup_run
+        && initial_cfg.schedule.run_on_boot
+        && run_daemon_cycle(
+            base_dir,
+            config_path,
+            state_path,
+            profile_dir,
+            verbose,
+            &mut log,
+            &mut shutdown,
+        )
+        .await
+            == CycleOutcome::Shutdown
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut warned_bad_cfg = false;
+    loop {
+        match load_config(config_path).and_then(|c| c.schedule.parse_hh_mm()) {
+            Ok(hhmm) => {
+                if hhmm != last_valid_hhmm {
+                    log.info(&format!(
+                        "[DAEMON] Picked up updated schedule time {:02}:{:02}.",
+                        hhmm.0, hhmm.1
+                    ));
+                    last_valid_hhmm = hhmm;
+                }
+                warned_bad_cfg = false;
+            }
+            Err(err) => {
+                if !warned_bad_cfg {
+                    log.error(&format!(
+                        "[DAEMON] Config reload error ({err:#}); keeping {:02}:{:02}.",
+                        last_valid_hhmm.0, last_valid_hhmm.1
+                    ));
+                    warned_bad_cfg = true;
+                }
+            }
+        }
+
+        let (hour, minute) = last_valid_hhmm;
+        let target_dt = next_run_datetime(chrono::Local::now(), hour, minute);
+        let total_wait = remaining_until(chrono::Local::now(), target_dt).unwrap_or(Duration::ZERO);
+        log.info(&format!(
+            "[DAEMON] Next run scheduled for {:02}:{:02} local time (sleeping {}m {}s).",
+            hour,
+            minute,
+            total_wait.as_secs() / 60,
+            total_wait.as_secs() % 60
+        ));
+
+        // Sleep in bounded 60s chunks against fixed `target_dt` so timer jitter, host suspend,
+        // or NTP forward jumps never roll over and skip today's run, while config edits apply quickly.
+        let mut target_changed = false;
+        while let Some(remaining) = remaining_until(chrono::Local::now(), target_dt) {
+            let chunk = if remaining <= Duration::from_secs(60) {
+                remaining + Duration::from_secs(1)
+            } else {
+                Duration::from_secs(60)
+            };
+            tokio::select! {
+                _ = sleep(chunk) => {}
+                _ = shutdown.wait() => {
+                    log.info("[DAEMON] Shutting down cleanly.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            if remaining > Duration::from_secs(60)
+                && let Ok(hhmm) = load_config(config_path).and_then(|c| c.schedule.parse_hh_mm())
+                && hhmm != last_valid_hhmm
+            {
+                target_changed = true;
+                break;
+            }
+        }
+
+        if target_changed {
+            continue;
+        }
+
+        if run_daemon_cycle(
+            base_dir,
+            config_path,
+            state_path,
+            profile_dir,
+            verbose,
+            &mut log,
+            &mut shutdown,
+        )
+        .await
+            == CycleOutcome::Shutdown
+        {
+            return Ok(ExitCode::SUCCESS);
         }
     }
 }
@@ -852,6 +1228,14 @@ fn resolve_editor_command() -> Result<(String, Vec<String>)> {
     }
     if cfg!(target_os = "windows") {
         Ok(("notepad.exe".to_string(), Vec::new()))
+    } else if cfg!(target_os = "macos")
+        && std::env::var_os("SSH_CONNECTION").is_none()
+        && std::env::var_os("SSH_TTY").is_none()
+    {
+        Ok((
+            "open".to_string(),
+            vec!["-W".to_string(), "-n".to_string(), "-t".to_string()],
+        ))
     } else {
         Ok(("vi".to_string(), Vec::new()))
     }
@@ -984,8 +1368,9 @@ fn cmd_config(
                 }
             }
 
-            // Edit a temporary copy so invalid syntax never leaves a broken config.toml on disk.
-            let tmp_edit = base_dir.join(format!("config.tmp.edit.{}", std::process::id()));
+            // Edit a temporary copy (with .toml extension for syntax highlighting) so invalid syntax
+            // never leaves a broken config.toml on disk.
+            let tmp_edit = base_dir.join(format!("config.tmp.{}.toml", std::process::id()));
             if config_path.exists() {
                 std::fs::copy(config_path, &tmp_edit).with_context(|| {
                     format!("Failed copying {} for editing", config_path.display())
@@ -1208,7 +1593,8 @@ fn sync_schedule_if_needed(
                 Ok(removed) => {
                     if removed {
                         log.info(&format!(
-                            "[SCHEDULE] Removed disabled Windows task '{prev_name}'."
+                            "[SCHEDULE] Removed disabled {} task '{prev_name}'.",
+                            schedule::platform_scheduler_name()
                         ));
                     }
                     state.schedule_signature = None;
@@ -1249,7 +1635,8 @@ fn sync_schedule_if_needed(
             state.installed_task_name = Some(cfg.schedule.task_name.clone());
             let _ = save_state(state_path, state);
             log.info(&format!(
-                "[SCHEDULE] Auto-configured Windows task '{}' (daily {}, boot_catchup={} [{}s]).",
+                "[SCHEDULE] Auto-configured {} task '{}' (daily {}, boot_catchup={} [{}s]).",
+                schedule::platform_scheduler_name(),
                 cfg.schedule.task_name,
                 cfg.schedule.time,
                 cfg.schedule.run_on_boot,
@@ -1351,15 +1738,15 @@ async fn execute_run(
     }
 
     let session_res: Result<SessionOutcome> = async {
-        if !browser.has_tiktok_session().await.unwrap_or(false) {
+        if !browser
+            .has_tiktok_session()
+            .await
+            .context("Failed checking TikTok session cookie via CDP")?
+        {
             return Err(anyhow!(
                 "No TikTok session cookie found. Run `tiktok-streak login` first."
             ));
         }
-
-        let t_inbox = Instant::now();
-        tiktok::open_messages_inbox(&mut browser, verbose).await?;
-        let inbox_ms = t_inbox.elapsed().as_millis();
 
         let mut sent_ok = 0usize;
         let mut failures: Vec<(String, String)> = Vec::new();
@@ -1381,6 +1768,34 @@ async fn execute_run(
             messages.push(msg);
         }
 
+        // Pre-warm target #1's chat pane in parallel with inbox hydration via `?u=<first_uid>`
+        // only when target #1 is a DM whose conversation_id actually belongs to that user_id.
+        let (preload_cid, preload_uid) = specs
+            .first()
+            .and_then(|first| {
+                let t = due.get(first.idx)?;
+                if t.is_group {
+                    return None;
+                }
+                let uid = t
+                    .user_id
+                    .as_deref()
+                    .filter(|u| config::is_valid_numeric_id(u))?;
+                if !first.cid.split(':').any(|part| part == uid) {
+                    return None;
+                }
+                Some((Some(first.cid.as_str()), Some(uid)))
+            })
+            .unwrap_or((None, None));
+
+        let inbox_ms = if !specs.is_empty() {
+            let t_inbox = Instant::now();
+            tiktok::open_messages_inbox(&mut browser, preload_uid, verbose).await?;
+            t_inbox.elapsed().as_millis()
+        } else {
+            0
+        };
+
         let mut dispatch_total_ms = 0u64;
         let mut settle_total_ms = 0u64;
         let mut verify_total_ms = 0u64;
@@ -1390,6 +1805,8 @@ async fn execute_run(
             let batch = tiktok::run_sidebar_batch(
                 &mut browser,
                 &specs,
+                preload_cid,
+                preload_uid,
                 cfg.behavior.pacing_ms,
                 cfg.behavior.settle_ms,
                 cfg.behavior.verify_delivery,
@@ -1828,5 +2245,59 @@ mod tests {
         assert_eq!(pick_message(&cfg, &targets[1], None, 0, 0), "a");
         assert_eq!(pick_message(&cfg, &targets[1], None, 0, 1), "b");
         assert_eq!(pick_message(&cfg, &targets[1], None, 1, 1), "c");
+    }
+
+    #[test]
+    fn computes_duration_until_next_local_schedule_time_and_handles_overshoot() {
+        use chrono::{NaiveDate, TimeZone};
+        let base_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let morning = chrono::Local
+            .from_local_datetime(&base_date.and_hms_opt(8, 0, 0).unwrap())
+            .single()
+            .unwrap();
+        let target_same = next_run_datetime(morning, 9, 30);
+        assert_eq!(
+            remaining_until(morning, target_same).unwrap().as_secs(),
+            90 * 60
+        );
+
+        let target_next = next_run_datetime(morning, 0, 0);
+        assert_eq!(
+            remaining_until(morning, target_next).unwrap().as_secs(),
+            16 * 3600
+        );
+
+        // Exact boundary schedules for tomorrow (never 0s spin)
+        let target_exact = next_run_datetime(morning, 8, 0);
+        assert_eq!(
+            remaining_until(morning, target_exact).unwrap().as_secs(),
+            24 * 3600
+        );
+
+        // Timer jitter or suspend overshoot past target_dt immediately triggers (never rolls to tomorrow)
+        let after_target = target_same + chrono::Duration::milliseconds(50);
+        assert!(remaining_until(after_target, target_same).is_none());
+    }
+
+    #[test]
+    fn logger_rotates_file_above_max_bytes() {
+        let dir = std::env::temp_dir().join(format!("ts_log_rot_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("test.log");
+        let prev_path = dir.join("test.log.prev");
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&prev_path);
+
+        let mut logger = Logger::new(Some(&log_path));
+        let big = "x".repeat(600 * 1024);
+        logger.info(&big);
+        assert!(!prev_path.exists());
+        // Next write detects size > MAX_LOG_BYTES and rotates into test.log.prev
+        logger.info("after rotation");
+        assert!(prev_path.exists());
+        let new_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(new_contents.contains("after rotation"));
+        drop(logger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
