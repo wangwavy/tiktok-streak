@@ -657,6 +657,16 @@ pub async fn open_messages_inbox(
     ))
 }
 
+/// Whether the inbox has loaded in the current page, without a login redirect or CAPTCHA.
+pub async fn inbox_is_open(browser: &mut BrowserSession) -> Result<bool> {
+    // An empty inbox only counts after 1.5s without rows
+    let js = INBOX_READY_OBSERVER_JS.replace("__INBOX_TIMEOUT_MS__", "2500");
+    let v = browser.eval_json(&js).await?;
+    let rows = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+    let empty = v.get("emptyInbox").and_then(|x| x.as_bool());
+    Ok(rows > 0 || empty.unwrap_or(false))
+}
+
 /// High-speed single-CDP-call batched engine for sidebar conversations:
 /// 1. Pass 1: clicks each target by immutable `data-conversation-id`, waits via `MutationObserver`
 ///    on `document.body` for header + message-list transition, pastes via Draft.js, clicks send,

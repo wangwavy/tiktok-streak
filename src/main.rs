@@ -74,7 +74,7 @@ enum Commands {
         #[arg(long)]
         days: Option<String>,
         /// Optional send priority (lower numbers run first; default 0)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         priority: Option<i32>,
     },
     /// Remove a friend or group from config.toml by exact label/ID or unique substring
@@ -1527,7 +1527,7 @@ async fn cmd_login(
     profile_dir: &Path,
 ) -> Result<ExitCode> {
     let cfg = load_or_default_config(config_path)?;
-    println!("Opening browser at https://www.tiktok.com/login ...");
+    println!("Opening browser at https://www.tiktok.com ...");
     println!(
         "Sign in manually (complete any 2FA / verification). Window closes automatically once logged in."
     );
@@ -1541,7 +1541,16 @@ async fn cmd_login(
     .await?;
 
     let login_res: Result<(bool, Option<String>)> = async {
-        browser.navigate("https://www.tiktok.com/login").await?;
+        // An old session cookie proves nothing (it may be dead or stuck behind a CAPTCHA), so open
+        // the inbox and wait until it loads or a new sign-in replaces the cookie.
+        let old_session = browser.tiktok_session().await.unwrap_or(None);
+        browser
+            .navigate(if old_session.is_some() {
+                "https://www.tiktok.com/messages?lang=en"
+            } else {
+                "https://www.tiktok.com/login"
+            })
+            .await?;
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut logged_in = false;
         while Instant::now() < deadline {
@@ -1553,7 +1562,11 @@ async fn cmd_login(
                     return Ok((false, None));
                 }
                 _ = sleep(Duration::from_millis(800)) => {
-                    if browser.has_tiktok_session().await.unwrap_or(false) {
+                    let session = browser.tiktok_session().await.unwrap_or(None);
+                    if session.is_some()
+                        && (session != old_session
+                            || tiktok::inbox_is_open(&mut browser).await.unwrap_or(false))
+                    {
                         sleep(Duration::from_millis(1200)).await;
                         logged_in = true;
                         break;

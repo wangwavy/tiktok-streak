@@ -379,6 +379,9 @@ impl BrowserSession {
         std::fs::create_dir_all(&abs_profile)
             .with_context(|| format!("Failed to create profile dir {}", abs_profile.display()))?;
 
+        #[cfg(unix)]
+        remove_foreign_profile_lock(&abs_profile);
+
         let port = pick_free_port()?;
         let mut cmd = Command::new(&browser);
         cmd.arg(format!("--remote-debugging-port={port}"))
@@ -584,6 +587,11 @@ impl BrowserSession {
     }
 
     pub async fn has_tiktok_session(&mut self) -> Result<bool> {
+        Ok(self.tiktok_session().await?.is_some())
+    }
+
+    /// Value of the unexpired TikTok session cookie, if there is one.
+    pub async fn tiktok_session(&mut self) -> Result<Option<String>> {
         let res = self
             .conn
             .call(
@@ -598,8 +606,8 @@ impl BrowserSession {
         let found = res
             .get("cookies")
             .and_then(|c| c.as_array())
-            .map(|arr| {
-                arr.iter().any(|c| {
+            .and_then(|arr| {
+                arr.iter().find(|c| {
                     let is_session = c.get("name").and_then(|n| n.as_str()) == Some("sessionid");
                     let non_empty = c
                         .get("value")
@@ -614,7 +622,9 @@ impl BrowserSession {
                     is_session && non_empty && not_expired
                 })
             })
-            .unwrap_or(false);
+            .and_then(|c| c.get("value"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         Ok(found)
     }
 
@@ -674,6 +684,33 @@ impl Drop for BrowserSession {
         }
         // On Windows, dropping `_job` closes the Job Object handle and terminates lingering children;
         // on Unix, dropping `pgroup` sends SIGKILL to the browser process group if not disarmed.
+    }
+}
+
+/// Chrome refuses a profile whose `SingletonLock` names another computer. That is what a killed
+/// browser leaves behind when `.profile` is copied to a server or its container is recreated.
+/// A lock from this computer is left alone, because Chrome checks that one itself.
+#[cfg(unix)]
+fn remove_foreign_profile_lock(profile: &Path) {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    let host = String::from_utf8_lossy(&buf[..len]);
+
+    // The lock is a symlink to `<hostname>-<pid>`
+    let Ok(owner) = std::fs::read_link(profile.join("SingletonLock")) else {
+        return;
+    };
+    let owner = owner.to_string_lossy();
+    if owner.rsplit_once('-').is_some_and(|(h, _)| h != host) {
+        for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
     }
 }
 
@@ -1189,5 +1226,26 @@ mod tests {
         );
         err_conn.close().await;
         err_server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removes_only_profile_locks_from_other_computers() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("ts_singleton_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let lock = dir.join("SingletonLock");
+        let _ = std::fs::remove_file(&lock);
+
+        symlink("some-other-host-4242", &lock).unwrap();
+        remove_foreign_profile_lock(&dir);
+        assert!(std::fs::read_link(&lock).is_err());
+
+        let host = std::process::Command::new("hostname").output().unwrap();
+        let host = String::from_utf8(host.stdout).unwrap();
+        symlink(format!("{}-4242", host.trim()), &lock).unwrap();
+        remove_foreign_profile_lock(&dir);
+        assert!(std::fs::read_link(&lock).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
