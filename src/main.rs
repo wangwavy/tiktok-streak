@@ -1713,6 +1713,8 @@ struct SendLedger<'a> {
     path: &'a Path,
     /// Records as they were before this run, put back when TikTok says a message was not sent.
     before: BTreeMap<String, Option<SentRecord>>,
+    /// Sends clicked in this run without a result yet, as state key and label.
+    clicked: BTreeMap<String, String>,
 }
 
 impl<'a> SendLedger<'a> {
@@ -1721,6 +1723,7 @@ impl<'a> SendLedger<'a> {
             state,
             path,
             before: BTreeMap::new(),
+            clicked: BTreeMap::new(),
         }
     }
 
@@ -1728,6 +1731,7 @@ impl<'a> SendLedger<'a> {
     fn sending(&mut self, target: &Target, message: &str, anchors: Vec<String>) -> Result<()> {
         let key = target.state_key();
         let (date, time) = local_now_parts();
+        self.clicked.insert(key.clone(), target.label.clone());
         // A `--force` resend must not make a target due again that already got today's message
         if let Some(rec) = self.state.sent.get(&key)
             && rec.confirmed
@@ -1753,12 +1757,12 @@ impl<'a> SendLedger<'a> {
     /// The message was seen in the chat.
     fn confirmed(&mut self, target: &Target, message: &str) -> Result<()> {
         let key = target.state_key();
+        self.clicked.remove(&key);
         if let Some(rec) = self.state.sent.get_mut(&key) {
             if rec.confirmed {
-                // `--force` resend of a target already confirmed today: refresh timestamp & message.
-                let (date, time) = local_now_parts();
-                rec.date = date;
-                rec.time = time;
+                // `--force` resend of a target already confirmed today: refresh time & message. The day
+                // stays the day of the click, or a run past midnight would skip the next day.
+                rec.time = local_now_parts().1;
                 rec.message = message.to_string();
             } else {
                 rec.confirmed = true;
@@ -1770,24 +1774,18 @@ impl<'a> SendLedger<'a> {
 
     /// Sends of this run that are still not confirmed.
     fn unconfirmed(&self) -> Vec<&str> {
-        self.before
-            .keys()
-            .filter_map(|key| self.state.sent.get(key))
-            .filter(|rec| !rec.confirmed)
-            .map(|rec| rec.label.as_str())
-            .collect()
+        self.clicked.values().map(String::as_str).collect()
     }
 
     /// Whether this specific target was sent in this run and is still unconfirmed.
     fn is_unconfirmed(&self, target: &Target) -> bool {
-        let key = target.state_key();
-        self.before.contains_key(&key)
-            && self.state.sent.get(&key).is_some_and(|rec| !rec.confirmed)
+        self.clicked.contains_key(&target.state_key())
     }
 
     /// The message certainly did not go out, so the target is due again.
     fn not_sent(&mut self, target: &Target) -> Result<()> {
         let key = target.state_key();
+        self.clicked.remove(&key);
         match self.before.remove(&key) {
             Some(Some(prev)) => {
                 self.state.sent.insert(key, prev);
@@ -2039,7 +2037,12 @@ async fn execute_run(
                 match item.status.as_str() {
                     "ok" => {
                         sent_ok += 1;
-                        if verbose {
+                        if !ledger.is_unconfirmed(target) {
+                            log.info(&format!(
+                                "  [OK] Earlier message did arrive -> {}",
+                                target.label
+                            ));
+                        } else if verbose {
                             log.info(&format!(
                                 "  [OK] {} ({}) [dispatch={}ms, verify={}ms]",
                                 target.label, item.header, item.dispatch_ms, item.verify_ms
@@ -2117,10 +2120,17 @@ async fn execute_run(
                 {
                     Ok((d_out, Some(v_out))) if d_out.submitted && v_out.verified => {
                         sent_ok += 1;
-                        log.info(&format!(
-                            "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
-                            target.label
-                        ));
+                        if ledger.is_unconfirmed(target) {
+                            log.info(&format!(
+                                "  [OK] Sent \"{msg}\" -> {} (uid fallback)",
+                                target.label
+                            ));
+                        } else {
+                            log.info(&format!(
+                                "  [OK] Earlier message did arrive -> {}",
+                                target.label
+                            ));
+                        }
                         ledger.confirmed(target, msg)?;
                     }
                     Ok((d_out, v_opt)) => {
@@ -2562,7 +2572,7 @@ mod tests {
         ledger.sending(target, "🔥", vec![]).unwrap();
         ledger.confirmed(target, "🔥").unwrap();
         ledger.sending(target, "again", vec![]).unwrap();
-        assert!(ledger.unconfirmed().is_empty());
+        assert!(ledger.is_unconfirmed(target));
         assert!(ledger.state.sent["cid:0:1:1:111"].confirmed);
         assert_eq!(ledger.state.sent["cid:0:1:1:111"].message, "🔥");
         ledger.confirmed(target, "again").unwrap();

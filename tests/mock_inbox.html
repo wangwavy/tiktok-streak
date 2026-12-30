@@ -53,7 +53,13 @@
       const el = document.createElement('div');
       el.dataset.e2e = 'dm-new-chat-item';
       el._mockId = m.id;
-      if (chat.fiberUuid) {
+      if (m.containerKey) {
+        let node = { key: m.containerKey, return: null };
+        for (let d = 0; d < 8; d++) node = { key: null, return: node };
+        el['__reactFiber$mock'] = node;
+      } else if (m.noId) {
+        // no ID anywhere
+      } else if (chat.fiberUuid) {
         attachMockFiber(el, m.id);
       } else {
         el.dataset.messageId = m.id;

@@ -334,7 +334,8 @@ const getItemKey = (el) => {
                 if (typeof pid === 'string' && pid.length > 0) return `rk:${pid}`;
                 if (typeof pid === 'number' && Number.isFinite(pid)) return `rk:${pid}`;
             }
-            if (!fallbackKey && cur.key !== null && cur.key !== undefined && String(cur.key).length > 0) {
+            // Higher up, a plain key may belong to a container that all messages share
+            if (d < 6 && !fallbackKey && cur.key !== null && cur.key !== undefined && String(cur.key).length > 0) {
                 fallbackKey = `rk:${cur.key}`;
             }
             cur = cur.return;
@@ -360,10 +361,14 @@ const readBaseline = () => {
     const list = findMsgList();
     const items = list ? [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')] : [];
     const last = items.length > 0 ? items[items.length - 1] : null;
-    const lastKeys = items
-        .slice(-3)
-        .map(getItemKey)
-        .filter(k => isKeyUniqueIn(items, k));
+    // Unbroken up to the newest message. With a gap at the end, yesterday's message would sit after
+    // the last known one and look like today's.
+    const lastKeys = [];
+    for (const item of items.slice(-3).reverse()) {
+        const k = getItemKey(item);
+        if (!isKeyUniqueIn(items, k)) break;
+        lastKeys.unshift(k);
+    }
     const lastKey = lastKeys.length > 0 ? lastKeys[lastKeys.length - 1] : '';
     return {
         count: items.length,
@@ -386,7 +391,8 @@ const getNewItemsSince = (list, baseline) => {
         const anchor = anchorKeys[k];
         for (let i = items.length - 1; i >= 0; i--) {
             if (getItemKey(items[i]) === anchor) {
-                return items.slice(i + 1);
+                // Skip the messages that already followed this one in the baseline
+                return items.slice(i + anchorKeys.length - k);
             }
         }
     }
@@ -403,7 +409,10 @@ const getNewItemsSince = (list, baseline) => {
 
 // Only keys that hold a long numeric ID or persistent UUID still mean the same message after reload
 const STABLE_ID_RE = /\d{15,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-const stableAnchors = (baseline) => (baseline.lastKeys || []).filter(k => STABLE_ID_RE.test(k));
+const stableAnchors = (baseline) => {
+    const keys = baseline.lastKeys || [];
+    return keys.slice(keys.findLastIndex(k => !STABLE_ID_RE.test(k)) + 1);
+};
 
 // Our own messages sit on the right half of the chat
 const isOwnMessage = (item, list, snippet, multiline) => {
@@ -429,11 +438,9 @@ const recheckSent = async (recheck) => {
     const itemsAfterAnchor = () => {
         const list = findMsgList();
         const items = list ? [...list.querySelectorAll('[data-e2e="dm-new-chat-item"]')] : [];
-        for (let k = recheck.anchors.length - 1; k >= 0; k--) {
-            const at = items.findIndex(el => getItemKey(el) === recheck.anchors[k]);
-            if (at >= 0) return items.slice(at + 1);
-        }
-        return null;
+        // Only the newest message from before the click marks where the new one has to be
+        const at = items.findIndex(el => getItemKey(el) === recheck.anchors.at(-1));
+        return at >= 0 ? items.slice(at + 1) : null;
     };
     const matches = () => (itemsAfterAnchor() || []).filter(el => readItemText(el, multiline).includes(snippet));
     await waitUntil(document.body, () => matches().length > 0, 3000);
@@ -826,7 +833,8 @@ pub async fn run_sidebar_batch(
             const maxRetries = {max_retries};
             const dispatchDeadline = performance.now() + {dispatch_deadline_ms};
             const verifyDeadline = performance.now() + {verify_deadline_ms};
-            let currentActiveCid = null;
+            let currentActiveCid = null; // null = nothing clicked yet, '' = clicked but not open yet
+            let pendingSwitch = null;
 
             const findRowByCid = async (cid) => {{
                 const sel = `[data-conversation-id="${{CSS.escape(cid)}}"]`;
@@ -885,10 +893,15 @@ pub async fn run_sidebar_batch(
                     wrap.closest('[data-e2e="dm-new-conversation-item"]') ||
                     wrap;
 
-                const prevHeader = readHeader();
+                // After a timeout the chat may have opened late, so a retry compares with the pane as
+                // it was before the first click
+                if (pendingSwitch?.cid !== cid) {{
+                    const prevItems = [...(findMsgList()?.querySelectorAll('[data-e2e="dm-new-chat-item"]') || [])];
+                    pendingSwitch = {{ cid, header: readHeader(), lastNode: prevItems.at(-1) || null, firstOpen: currentActiveCid === null }};
+                }}
+                const prevHeader = pendingSwitch.header;
                 const prevNick = prevHeader.split('|')[0] || '';
-                const prevItems = [...(findMsgList()?.querySelectorAll('[data-e2e="dm-new-chat-item"]') || [])];
-                const prevLastNode = prevItems.length > 0 ? prevItems[prevItems.length - 1] : null;
+                const prevLastNode = pendingSwitch.lastNode;
                 const readRowNick = (r) => {{
                     const el = r.querySelector('[data-e2e="dm-new-conversation-nickname"], [class*="InfoNickname"], [class*="Nickname"]');
                     return (el?.textContent || '').trim() || ((r.innerText || '').split('\n')[0] || '').trim();
@@ -900,7 +913,7 @@ pub async fn run_sidebar_batch(
                     return sc && sc !== cid;
                 }})();
                 const autoOpenedMatch =
-                    currentActiveCid === null &&
+                    pendingSwitch.firstOpen &&
                     !selectedOther &&
                     prevNick.length > 0 &&
                     rowNick.length > 0 &&
@@ -913,7 +926,7 @@ pub async fn run_sidebar_batch(
                     rowNick.length > 0 &&
                     rowNick.toLowerCase() !== prevNick.toLowerCase();
                 const preloadedMatch =
-                    currentActiveCid === null &&
+                    pendingSwitch.firstOpen &&
                     preloadCid &&
                     cid === preloadCid &&
                     preloadUid &&
@@ -942,14 +955,19 @@ pub async fn run_sidebar_batch(
                         readRowNick(r).toLowerCase() === rowNick.toLowerCase()
                 );
                 const isFirstRow = document.querySelector('[data-conversation-id]') === wrap;
+                // The open chat is only the top row if TikTok picked it, not if it was preloaded for
+                // another target (who may share this nickname and be missing from the sidebar).
+                const preloadedOther = !!preloadUid && !cid.split(':').includes(preloadUid);
                 const paneChanged = () =>
                     readHeader() !== prevHeader || !!(prevLastNode && !prevLastNode.isConnected);
                 const alreadyActive =
                     knownActive ||
                     (autoOpenedMatch &&
-                        ((isFirstRow && !twin) ||
+                        ((isFirstRow && !twin && !preloadedOther) ||
                             !(await waitUntil(document.body, paneChanged, twin ? 5000 : 1500))));
 
+                // Until the switch is confirmed no chat counts as open, the old one included
+                currentActiveCid = '';
                 const switchBudget = Math.max(400, Math.min(6000, maxWaitMs));
                 const switched = await waitUntil(document.body, () => {{
                     const h = readHeader();
@@ -975,6 +993,7 @@ pub async fn run_sidebar_batch(
                     }}, listWait);
                 }}
                 currentActiveCid = cid;
+                pendingSwitch = null;
                 return {{ found: true, header: switched.header, blocked: switched.blocked, switchFailed: false }};
             }};
 
@@ -1139,7 +1158,9 @@ pub async fn run_sidebar_batch(
                     if (pacingMs > 0 && i + 1 < specs.length) await sleep(pacingMs);
                 }} else {{
                     outMap.set(spec.idx, {{
-                        idx: spec.idx, status: 'failed', header: lastHeader, error: lastErr,
+                        // After a click the text may still have gone out late, so the next run looks first
+                        idx: spec.idx, status: clicked ? 'unconfirmed' : 'failed',
+                        header: lastHeader, error: lastErr,
                         dispatch_ms: dispatchMs, verify_ms: 0
                     }});
                 }}
@@ -1315,6 +1336,8 @@ pub async fn run_sidebar_batch(
 }
 
 /// Fallback path for DM targets not currently present in the inbox sidebar (navigates via immutable `u=<uid>`).
+/// Once send was clicked in any attempt, a later failure (page timeout, CAPTCHA, text still in the box)
+/// doesn't prove that the message stayed behind, so that is reported as submitted but unverified.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_dm_via_uid_fallback(
     browser: &mut BrowserSession,
@@ -1326,6 +1349,44 @@ pub async fn send_dm_via_uid_fallback(
     max_retries: u8,
     verbose: bool,
     on_sending: &mut dyn FnMut(Vec<String>) -> Result<()>,
+) -> Result<(DispatchOutcome, Option<VerifyOutcome>)> {
+    let mut clicked = false;
+    let (mut dispatch, mut verify) = try_uid_fallback(
+        browser,
+        target,
+        message,
+        recheck,
+        settle_ms,
+        verify_delivery,
+        max_retries,
+        verbose,
+        on_sending,
+        &mut clicked,
+    )
+    .await?;
+    if clicked && !dispatch.submitted {
+        dispatch.submitted = true;
+        verify = Some(VerifyOutcome {
+            verified: false,
+            rejected: false,
+            error: dispatch.error.take(),
+        });
+    }
+    Ok((dispatch, verify))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_uid_fallback(
+    browser: &mut BrowserSession,
+    target: &Target,
+    message: &str,
+    recheck: Option<&Recheck>,
+    settle_ms: u64,
+    verify_delivery: bool,
+    max_retries: u8,
+    verbose: bool,
+    on_sending: &mut dyn FnMut(Vec<String>) -> Result<()>,
+    clicked_once: &mut bool,
 ) -> Result<(DispatchOutcome, Option<VerifyOutcome>)> {
     let uid = target
         .user_id
@@ -1539,6 +1600,7 @@ pub async fn send_dm_via_uid_fallback(
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
         let clicked = v.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
+        *clicked_once |= clicked;
         // If send was clicked and this attempt still retries, recheck first even if anchors are empty
         // (empty anchors safely return 'unknown' instead of blindly resending).
         if clicked {
@@ -1759,6 +1821,8 @@ mod tests {
 
     struct Mock {
         browser: BrowserSession,
+        /// `(cid, uid)` of the chat that was opened by URL before the batch
+        preload: Option<(&'static str, &'static str)>,
         dir: std::path::PathBuf,
     }
 
@@ -1806,7 +1870,11 @@ mod tests {
                 .eval_json(&format!("{setup}; true"))
                 .await
                 .expect("mock setup");
-            Some(Self { browser, dir })
+            Some(Self {
+                browser,
+                preload: None,
+                dir,
+            })
         }
 
         async fn send(
@@ -1828,8 +1896,8 @@ mod tests {
             let res = run_sidebar_batch(
                 &mut self.browser,
                 &specs,
-                None,
-                None,
+                self.preload.map(|p| p.0),
+                self.preload.map(|p| p.1),
                 0,
                 300,
                 true,
@@ -1991,7 +2059,7 @@ mod tests {
         };
         let (res, _) = mock.send(&[(ALICE, None), (BOB, None)], 120).await;
         // Both chats hold yesterday's identical 🔥, which must not count as today's
-        assert_eq!(statuses(&res), ["failed", "unconfirmed"]);
+        assert_eq!(statuses(&res), ["unconfirmed", "unconfirmed"]);
         mock.close().await;
     }
 
@@ -2086,6 +2154,79 @@ mod tests {
             stalls, 0,
             "should not wait for the pane to change when no other row has the same nickname"
         );
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn preloaded_friend_missing_from_the_sidebar_is_not_mistaken_for_a_namesake() {
+        // Alice was opened by URL and has no sidebar row. Bob has the same nickname and the top row.
+        let setup = format!(
+            "addChat('{BOB}', 'Alex', {{ openDelay: 300 }}); addChat('{ALICE}', 'Alex'); \
+             document.querySelector('[data-conversation-id=\"{ALICE}\"]').remove(); show('{ALICE}')"
+        );
+        let Some(mut mock) = Mock::open("namesake", &setup).await else {
+            return;
+        };
+        mock.preload = Some((ALICE, "201"));
+        let (res, _) = mock.send(&[(ALICE, None), (BOB, None)], 90).await;
+        assert_eq!(mock.sends(ALICE).await, 0);
+        assert_eq!(mock.sends(BOB).await, 1);
+        assert_eq!(statuses(&res), ["not_in_sidebar", "ok"]);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn slow_chat_opens_on_retry_and_is_not_mixed_up_with_the_previous_one() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); addChat('{BOB}', 'Bob', {{ openDelay: 6200 }}); \
+             addChat('{CARA}', 'Cara', {{ openDelay: 60000 }})"
+        );
+        let Some(mut mock) = Mock::open("slow", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock
+            .send(&[(ALICE, None), (BOB, None), (CARA, None)], 120)
+            .await;
+        assert_eq!(statuses(&res)[0], "ok");
+        assert_ne!(statuses(&res)[1], "failed");
+        assert_eq!(statuses(&res)[2], "failed");
+        assert_eq!(sending.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn newest_message_without_an_id_is_never_taken_for_the_new_one() {
+        // Alice's newest 🔥 has no ID at all, Bob's only has the key of a container around the list
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice', {{ behaviour: 'vanish' }}); \
+             addMessage('{ALICE}', '🔥', true, {{ noId: true }}); \
+             addChat('{BOB}', 'Bob', {{ empty: true }}); \
+             addMessage('{BOB}', '🔥', true, {{ containerKey: '7000000000000000999' }})"
+        );
+        let Some(mut mock) = Mock::open("no_id", &setup).await else {
+            return;
+        };
+        let (res, sending) = mock.send(&[(ALICE, None), (BOB, None)], 90).await;
+        assert_eq!(statuses(&res), ["unconfirmed", "ok"]);
+        // Nothing to go by in a later run, so nothing may be stored either
+        assert!(sending.iter().all(|s| s.1.is_empty()), "{sending:?}");
+        mock.close().await;
+    }
+
+    #[tokio::test]
+    async fn chat_that_is_already_open_but_slow_to_load_works_on_retry() {
+        let setup = format!(
+            "addChat('{ALICE}', 'Alice'); show('{ALICE}'); \
+             const box = document.querySelector('[contenteditable]'); \
+             box.removeAttribute('contenteditable'); \
+             setTimeout(() => box.setAttribute('contenteditable', 'true'), 8000)"
+        );
+        let Some(mut mock) = Mock::open("slow_open", &setup).await else {
+            return;
+        };
+        let (res, _) = mock.send(&[(ALICE, None)], 90).await;
+        assert_eq!(statuses(&res), ["ok"]);
+        assert_eq!(mock.sends(ALICE).await, 1);
         mock.close().await;
     }
 }
