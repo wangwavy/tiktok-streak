@@ -139,7 +139,7 @@ pub fn current_windows_user_id() -> Option<String> {
 /// - Daily CalendarTrigger at `schedule.time` (default 00:00 / 12:00 AM)
 /// - Optional LogonTrigger with `<UserId>` before `<Delay>` (non-elevated compatible)
 /// - `StartWhenAvailable = true`, `RunOnlyIfNetworkAvailable = true`, `IgnoreNew`
-/// - `ExecutionTimeLimit` sized >= `run_timeout_secs + 120s` (minimum 10 min)
+/// - `ExecutionTimeLimit` with room for every retry (minimum 10 min)
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_windows_task_xml(
     cfg: &ScheduleConfig,
@@ -154,7 +154,7 @@ pub fn build_windows_task_xml(
 
     let log_file = base_dir.join("last-run.log");
     let args = format!(
-        "--dir {} run --log-file {}",
+        "--dir {} run --retry --log-file {}",
         quote_windows_arg(&base_dir.display().to_string()),
         quote_windows_arg(&log_file.display().to_string())
     );
@@ -179,6 +179,8 @@ pub fn build_windows_task_xml(
         String::new()
     };
 
+    // Task Scheduler only uses this when the program can't be started at all, not when it exits with
+    // an error. Failed runs are retried by `run --retry`.
     let restart_block = if cfg.retry_count > 0 {
         format!(
             "    <RestartOnFailure>\n      <Interval>PT{}M</Interval>\n      <Count>{}</Count>\n    </RestartOnFailure>\n",
@@ -188,7 +190,12 @@ pub fn build_windows_task_xml(
         String::new()
     };
 
-    let exec_limit_secs = run_timeout_secs.saturating_add(120).max(600);
+    let retries = u64::from(cfg.retry_count);
+    let exec_limit_secs = run_timeout_secs
+        .saturating_add(120)
+        .saturating_mul(retries + 1)
+        .saturating_add(retries * u64::from(cfg.retry_interval_mins) * 60)
+        .max(600);
     let wake = if cfg.wake_to_run { "true" } else { "false" };
     let exe_xml = xml_escape(&exe_path.display().to_string());
     let args_xml = xml_escape(&args);
@@ -298,6 +305,7 @@ pub fn build_macos_launchd_plist(
     <string>--dir</string>
     <string>{dir}</string>
     <string>run</string>
+    <string>--retry</string>
     <string>--log-file</string>
     <string>{log}</string>
   </array>
@@ -425,7 +433,7 @@ pub fn build_crontab_block(
     let (hour, minute) = cfg.parse_hh_mm()?;
     let log_file = base_dir.join("last-run.log");
     let run_cmd = format!(
-        "{} --dir {} run --log-file {}",
+        "{} --dir {} run --retry --log-file {}",
         quote_posix_arg(&exe_path.display().to_string())?,
         quote_posix_arg(&base_dir.display().to_string())?,
         quote_posix_arg(&log_file.display().to_string())?,
@@ -504,6 +512,13 @@ pub fn upsert_crontab_block(
     out.push_str(&block);
     out.push('\n');
     Ok(out)
+}
+
+/// True inside a run that launchd started. Reloading the agent from there would kill that very run
+/// and leave the agent unloaded. The other schedulers let a task replace itself.
+pub fn running_as_scheduled_task() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n.starts_with("com.tiktokstreak."))
 }
 
 // ───────────────────────────── Windows implementation ─────────────────────────────
@@ -735,10 +750,17 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     let label = macos_launchd_label(task_name)?;
     let existed = plist_path.exists();
     let domain = macos_gui_domain();
-    unload_macos_agent(&domain, &label, &plist_path);
+    // From inside the agent's own run the unload ends this process, so the plist has to go first
+    let from_own_run = running_as_scheduled_task();
+    if !from_own_run {
+        unload_macos_agent(&domain, &label, &plist_path);
+    }
     if existed {
         std::fs::remove_file(&plist_path)
             .with_context(|| format!("Failed removing {}", plist_path.display()))?;
+    }
+    if from_own_run {
+        unload_macos_agent(&domain, &label, &plist_path);
     }
     Ok(existed)
 }
@@ -1068,11 +1090,12 @@ mod tests {
         .unwrap();
 
         assert!(xml.contains("<StartBoundary>2026-01-01T00:00:00</StartBoundary>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT1020S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT4440S</ExecutionTimeLimit>"));
         let uid_pos = xml.find("<UserId>PC\\alice</UserId>").unwrap();
         let delay_pos = xml.find("<Delay>PT45S</Delay>").unwrap();
         assert!(uid_pos < delay_pos, "<UserId> must precede <Delay> per XSD");
         assert!(xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains("tiktok-streak&quot; run --retry --log-file"));
     }
 
     #[test]
@@ -1115,6 +1138,7 @@ mod tests {
         assert!(plist.contains("<integer>9</integer>"));
         assert!(plist.contains("<integer>15</integer>"));
         assert!(plist.contains("<true/>"));
+        assert!(plist.contains("<string>--retry</string>"));
         assert!(plist.contains("tiktok &amp; friends"));
     }
 
@@ -1142,6 +1166,8 @@ mod tests {
         assert!(svc.contains("WorkingDirectory=/home/alice/my dir 100%%\n"));
         assert!(svc.contains("RuntimeMaxSec=300"));
         assert!(svc.contains("Restart=on-failure"));
+        // systemd does the retrying itself
+        assert!(!svc.contains("--retry"));
         assert!(svc.contains("RestartSec=120"));
         assert!(svc.contains("StartLimitBurst=4"));
         assert!(timer.contains("OnCalendar=*-*-* 00:05:00"));
@@ -1169,6 +1195,7 @@ mod tests {
         assert!(updated.contains("0 1 * * * /usr/bin/backup"));
         assert!(updated.contains("# BEGIN tiktok-streak:TikTokStreak"));
         assert!(updated.contains("30 6 * * * '/usr/local/bin/tiktok-streak'"));
+        assert_eq!(updated.matches(" run --retry --log-file ").count(), 2);
         assert!(updated.contains("'/home/o'\\''brien/100\\% streak'"));
         assert!(updated.contains("@reboot sleep 30 && "));
 

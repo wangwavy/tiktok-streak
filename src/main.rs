@@ -153,6 +153,9 @@ enum Commands {
         /// Skip automatic scheduled task sync on this run
         #[arg(long)]
         no_schedule_sync: bool,
+        /// Retry failed runs per `schedule.retry_count` (set by the scheduled task)
+        #[arg(long, hide = true, conflicts_with_all = ["headed", "force", "only", "message"])]
+        retry: bool,
         /// Append run output into a log file (rotates automatically above 512 KiB)
         #[arg(long)]
         log_file: Option<PathBuf>,
@@ -750,6 +753,7 @@ async fn real_main() -> Result<ExitCode> {
             message,
             verbose,
             no_schedule_sync,
+            retry,
             log_file,
         } => {
             if let Some(ref flt) = only
@@ -763,7 +767,7 @@ async fn real_main() -> Result<ExitCode> {
                 return Err(anyhow!("`--message` cannot be empty"));
             }
 
-            let _lock = match RunLock::acquire(&base_dir) {
+            let lock = match RunLock::acquire(&base_dir) {
                 Ok(l) => l,
                 Err(LockError::AlreadyHeld) => {
                     println!("[SKIP] Another tiktok-streak process is already running.");
@@ -793,6 +797,26 @@ async fn real_main() -> Result<ExitCode> {
 
             if !no_schedule_sync {
                 sync_schedule_if_needed(&cfg, &mut state, &state_path, &base_dir, &mut log, false);
+            }
+
+            if retry {
+                drop(lock);
+                let mut shutdown = ShutdownSignal::new();
+                let outcome = run_with_retries(
+                    &base_dir,
+                    &config_path,
+                    &state_path,
+                    &profile_dir,
+                    verbose,
+                    "RUN",
+                    &mut log,
+                    &mut shutdown,
+                )
+                .await;
+                return Ok(match outcome {
+                    CycleOutcome::Completed => ExitCode::SUCCESS,
+                    CycleOutcome::Failed | CycleOutcome::Shutdown => ExitCode::FAILURE,
+                });
             }
 
             let effective_headed = headed || !cfg.behavior.headless;
@@ -951,13 +975,16 @@ fn remaining_until(
     Some(Duration::from_millis(millis))
 }
 
+/// Runs today's sends, retrying per `schedule.retry_count`. Used by the daemon and by scheduled
+/// runs, because Task Scheduler, launchd and cron don't rerun a program that exits with an error.
 #[allow(clippy::too_many_arguments)]
-async fn run_daemon_cycle(
+async fn run_with_retries(
     base_dir: &Path,
     config_path: &Path,
     state_path: &Path,
     profile_dir: &Path,
     verbose: bool,
+    tag: &str,
     log: &mut Logger,
     shutdown: &mut ShutdownSignal,
 ) -> CycleOutcome {
@@ -965,7 +992,7 @@ async fn run_daemon_cycle(
     let cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
-            log.error(&format!("[DAEMON] Config error: {err:#}"));
+            log.error(&format!("[{tag}] Config error: {err:#}"));
             return CycleOutcome::Failed;
         }
     };
@@ -977,11 +1004,13 @@ async fn run_daemon_cycle(
         let _lock = match RunLock::acquire(base_dir) {
             Ok(l) => l,
             Err(LockError::AlreadyHeld) => {
-                log.info("[DAEMON] Another tiktok-streak process is active; skipping cycle.");
+                log.info(&format!(
+                    "[{tag}] Another tiktok-streak process is active; skipping cycle."
+                ));
                 return CycleOutcome::Completed;
             }
             Err(LockError::Io(err)) => {
-                log.error(&format!("[DAEMON] Lock error: {err:#}"));
+                log.error(&format!("[{tag}] Lock error: {err:#}"));
                 return CycleOutcome::Failed;
             }
         };
@@ -1031,7 +1060,7 @@ async fn run_daemon_cycle(
                 }
             }
             _ = shutdown.wait() => {
-                log.info("[DAEMON] Shutdown signal received during run.");
+                log.info(&format!("[{tag}] Shutdown signal received during run."));
                 CycleOutcome::Shutdown
             }
         };
@@ -1043,14 +1072,14 @@ async fn run_daemon_cycle(
 
         if attempt < max_attempts {
             log.info(&format!(
-                "[DAEMON] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
+                "[{tag}] Attempt {attempt}/{max_attempts} failed; retrying in {}m...",
                 cfg.schedule.retry_interval_mins
             ));
             drop(_lock);
             tokio::select! {
                 _ = sleep(retry_wait) => {}
                 _ = shutdown.wait() => {
-                    log.info("[DAEMON] Shutdown signal received during retry backoff.");
+                    log.info(&format!("[{tag}] Shutdown signal received during retry backoff."));
                     return CycleOutcome::Shutdown;
                 }
             }
@@ -1082,12 +1111,13 @@ async fn cmd_daemon(
 
     if !no_startup_run
         && initial_cfg.schedule.run_on_boot
-        && run_daemon_cycle(
+        && run_with_retries(
             base_dir,
             config_path,
             state_path,
             profile_dir,
             verbose,
+            "DAEMON",
             &mut log,
             &mut shutdown,
         )
@@ -1161,12 +1191,13 @@ async fn cmd_daemon(
             continue;
         }
 
-        if run_daemon_cycle(
+        if run_with_retries(
             base_dir,
             config_path,
             state_path,
             profile_dir,
             verbose,
+            "DAEMON",
             &mut log,
             &mut shutdown,
         )
@@ -1620,6 +1651,13 @@ fn sync_schedule_if_needed(
         .signature(&exe, base_dir, cfg.behavior.run_timeout_secs);
 
     if state.schedule_signature.as_deref() == Some(expected_sig.as_str()) {
+        return;
+    }
+
+    if schedule::running_as_scheduled_task() {
+        log.info(
+            "[SCHEDULE] Settings changed. Run `tiktok-streak schedule install` once to apply them to the scheduled task.",
+        );
         return;
     }
 

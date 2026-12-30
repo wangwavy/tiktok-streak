@@ -261,7 +261,7 @@ impl ScheduleConfig {
 
     pub fn signature(&self, exe_path: &Path, base_dir: &Path, run_timeout_secs: u64) -> String {
         format!(
-            "v5|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "v6|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.task_name,
             self.time,
             self.run_on_boot,
