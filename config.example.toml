@@ -8,8 +8,8 @@ random_messages = ["🔥"]
 [schedule]
 # Auto-registers and updates your OS scheduler (Windows Task Scheduler, macOS launchd, Linux systemd/cron)
 enabled = true
-# 24-hour local time (default "00:00" = 12:00 AM)
-time = "00:00"
+# 24-hour local time (default "00:01" = 12:01 AM, avoiding midnight OS timezone refreshes)
+time = "00:01"
 # Also run on first boot/logon if today's streaks were missed
 run_on_boot = true
 # Seconds to wait after boot/logon so Wi-Fi/Ethernet comes up

@@ -141,9 +141,10 @@ pub fn current_windows_user_id() -> Option<String> {
 }
 
 /// Generates a Windows Task Scheduler 1.2 XML definition (strict XSD child order):
-/// - Daily CalendarTrigger at `schedule.time` (default 00:00 / 12:00 AM)
+/// - Daily CalendarTrigger at `schedule.time` (default 00:01 / 12:01 AM) with same-day hourly
+///   catch-up repetition (stops before midnight so custom daytime schedules never fire early)
 /// - Optional LogonTrigger with `<UserId>` before `<Delay>` (non-elevated compatible)
-/// - `StartWhenAvailable = true`, `RunOnlyIfNetworkAvailable = true`, `IgnoreNew`
+/// - `StartWhenAvailable = true`, `RunOnlyIfNetworkAvailable = false` (retries handle offline wake), `IgnoreNew`
 /// - `ExecutionTimeLimit` with room for every retry (minimum 10 min)
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_windows_task_xml(
@@ -156,6 +157,18 @@ pub fn build_windows_task_xml(
     cfg.validate()?;
     let (hour, minute) = cfg.parse_hh_mm()?;
     let start_boundary = format!("2026-01-01T{hour:02}:{minute:02}:00");
+
+    // Task Scheduler 1.2 XSD triggerBaseType sequence: Repetition -> StartBoundary -> Enabled.
+    // Repeat hourly for the rest of the same calendar day so sleep/wake or Windows' Jan 1 midnight
+    // timezone refresh can never cause a whole day to be missed; once sent, `run` skips in ~45ms.
+    let remaining_hours = 23u8.saturating_sub(hour);
+    let repetition_block = if remaining_hours > 0 {
+        format!(
+            "      <Repetition>\n        <Interval>PT1H</Interval>\n        <Duration>PT{remaining_hours}H</Duration>\n        <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n"
+        )
+    } else {
+        String::new()
+    };
 
     let log_file = base_dir.join("last-run.log");
     let args = format!(
@@ -210,11 +223,11 @@ pub fn build_windows_task_xml(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Runs TikTokStreak daily (default 00:00) and on first boot/logon if missed.</Description>
+    <Description>Runs TikTokStreak daily (default 00:01) with same-day hourly and boot/logon catch-up.</Description>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
-      <StartBoundary>{start_boundary}</StartBoundary>
+{repetition_block}      <StartBoundary>{start_boundary}</StartBoundary>
       <Enabled>true</Enabled>
       <ScheduleByDay>
         <DaysInterval>1</DaysInterval>
@@ -233,7 +246,7 @@ pub fn build_windows_task_xml(
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
       <StopOnIdleEnd>false</StopOnIdleEnd>
       <RestartOnIdle>false</RestartOnIdle>
@@ -1145,13 +1158,51 @@ mod tests {
         )
         .unwrap();
 
-        assert!(xml.contains("<StartBoundary>2026-01-01T00:00:00</StartBoundary>"));
+        assert!(xml.contains("<StartBoundary>2026-01-01T00:01:00</StartBoundary>"));
+        let rep_pos = xml.find("<Repetition>").unwrap();
+        let sb_pos = xml.find("<StartBoundary>").unwrap();
+        assert!(
+            rep_pos < sb_pos,
+            "<Repetition> must precede <StartBoundary> per XSD"
+        );
+        assert!(xml.contains("<Interval>PT1H</Interval>"));
+        assert!(xml.contains("<Duration>PT23H</Duration>"));
+        assert!(xml.contains("<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT4440S</ExecutionTimeLimit>"));
         let uid_pos = xml.find("<UserId>PC\\alice</UserId>").unwrap();
         let delay_pos = xml.find("<Delay>PT45S</Delay>").unwrap();
         assert!(uid_pos < delay_pos, "<UserId> must precede <Delay> per XSD");
         assert!(xml.contains("<RestartOnFailure>"));
         assert!(xml.contains("tiktok-streak&quot; run --retry --log-file"));
+
+        // Daytime schedule bounds hourly repetition to the same calendar day (never crosses midnight)
+        let daytime = ScheduleConfig {
+            time: "09:30".into(),
+            ..Default::default()
+        };
+        let daytime_xml = build_windows_task_xml(
+            &daytime,
+            &PathBuf::from(r"C:\app\tiktok-streak.exe"),
+            &PathBuf::from(r"C:\app"),
+            180,
+            None,
+        )
+        .unwrap();
+        assert!(daytime_xml.contains("<Duration>PT14H</Duration>"));
+
+        let late = ScheduleConfig {
+            time: "23:30".into(),
+            ..Default::default()
+        };
+        let late_xml = build_windows_task_xml(
+            &late,
+            &PathBuf::from(r"C:\app\tiktok-streak.exe"),
+            &PathBuf::from(r"C:\app"),
+            180,
+            None,
+        )
+        .unwrap();
+        assert!(!late_xml.contains("<Repetition>"));
     }
 
     #[test]

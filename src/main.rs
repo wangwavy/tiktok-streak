@@ -194,6 +194,7 @@ enum ScheduleAction {
 struct Logger {
     path: Option<PathBuf>,
     file: Option<std::fs::File>,
+    opened: bool,
     bytes: u64,
     rotation_failed: bool,
 }
@@ -233,16 +234,25 @@ impl Logger {
     }
 
     fn new(path: Option<&Path>) -> Self {
-        let owned = path.map(Path::to_path_buf);
-        let (file, bytes, rotation_failed) = match owned.as_deref() {
-            Some(p) => Self::open_file(p, true),
-            None => (None, 0, false),
-        };
         Self {
-            path: owned,
-            file,
-            bytes,
-            rotation_failed,
+            path: path.map(Path::to_path_buf),
+            file: None,
+            opened: false,
+            bytes: 0,
+            rotation_failed: false,
+        }
+    }
+
+    fn ensure_open(&mut self) {
+        if self.opened {
+            return;
+        }
+        self.opened = true;
+        if let Some(ref p) = self.path {
+            let (file, bytes, rotation_failed) = Self::open_file(p, true);
+            self.file = file;
+            self.bytes = bytes;
+            self.rotation_failed = rotation_failed;
         }
     }
 
@@ -250,7 +260,7 @@ impl Logger {
         let Some(ref p) = self.path else {
             return;
         };
-        if self.rotation_failed {
+        if !self.opened || self.rotation_failed {
             return;
         }
         if self.bytes > MAX_LOG_BYTES {
@@ -263,6 +273,7 @@ impl Logger {
     }
 
     fn write_line(&mut self, line: &str) {
+        self.ensure_open();
         self.rotate_if_needed();
         if let Some(f) = &mut self.file
             && f.write_all(line.as_bytes()).is_ok()
@@ -273,7 +284,7 @@ impl Logger {
 
     fn info(&mut self, msg: &str) {
         println!("{msg}");
-        if self.file.is_some() {
+        if self.path.is_some() {
             let line = format!("[{}] {msg}\n", local_time_now());
             self.write_line(&line);
         }
@@ -281,7 +292,7 @@ impl Logger {
 
     fn error(&mut self, msg: &str) {
         eprintln!("{msg}");
-        if self.file.is_some() {
+        if self.path.is_some() {
             let line = format!("[{}] ERROR: {msg}\n", local_time_now());
             self.write_line(&line);
         }
@@ -2006,6 +2017,7 @@ async fn execute_run(
     let mut due = Vec::new();
     let mut skipped_sent = 0usize;
     let mut skipped_offday = 0usize;
+    let mut skip_notes: Vec<String> = Vec::new();
 
     for t in &cfg.targets {
         if !t.enabled {
@@ -2019,7 +2031,7 @@ async fn execute_run(
         if !force && !t.is_scheduled_for_weekday(weekday) {
             skipped_offday += 1;
             if verbose {
-                log.info(&format!("[SKIP] {} (not scheduled on {weekday})", t.label));
+                skip_notes.push(format!("[SKIP] {} (not scheduled on {weekday})", t.label));
             }
             continue;
         }
@@ -2027,7 +2039,7 @@ async fn execute_run(
         match state.sent.get(&key) {
             Some(r) if !force && r.confirmed && r.date == run_date => {
                 skipped_sent += 1;
-                log.info(&format!(
+                skip_notes.push(format!(
                     "[SKIP] {} (already sent today at {})",
                     t.label, r.time
                 ));
@@ -2041,13 +2053,21 @@ async fn execute_run(
 
     if due.is_empty() {
         if skipped > 0 {
-            log.info(&format!(
+            // Print to stdout only so hourly catch-up skips don't overwrite/spam last-run.log.
+            for line in &skip_notes {
+                println!("{line}");
+            }
+            println!(
                 "No targets due today ({run_date}: {skipped_sent} already sent, {skipped_offday} off-day). Use --force to override."
-            ));
+            );
             return Ok(ExitCode::SUCCESS);
         }
         log.error("No matching enabled targets in config.toml");
         return Ok(ExitCode::FAILURE);
+    }
+
+    for line in &skip_notes {
+        log.info(line);
     }
 
     // Without a writable state.json a retry would send everything again, so find out before sending

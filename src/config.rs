@@ -67,7 +67,7 @@ fn default_true() -> bool {
 pub struct ScheduleConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Daily trigger time in 24-hour `HH:MM` format (defaults to `00:00` / 12:00 AM).
+    /// Daily trigger time in 24-hour `HH:MM` format (defaults to `00:01` / 12:01 AM to avoid midnight OS timezone refreshes).
     #[serde(default = "default_schedule_time")]
     pub time: String,
     /// Also trigger shortly after logon/boot so missed runs execute on first boot.
@@ -106,7 +106,7 @@ impl Default for ScheduleConfig {
 }
 
 fn default_schedule_time() -> String {
-    "00:00".to_string()
+    "00:01".to_string()
 }
 fn default_boot_delay_secs() -> u16 {
     45
@@ -261,7 +261,7 @@ impl ScheduleConfig {
 
     pub fn signature(&self, exe_path: &Path, base_dir: &Path, run_timeout_secs: u64) -> String {
         format!(
-            "v6|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "v7|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.task_name,
             self.time,
             self.run_on_boot,
@@ -1001,7 +1001,7 @@ mod tests {
         .unwrap();
         cfg.normalize();
         assert!(cfg.schedule.enabled);
-        assert_eq!(cfg.schedule.time, "00:00");
+        assert_eq!(cfg.schedule.time, "00:01");
         assert!(cfg.schedule.run_on_boot);
         assert_eq!(cfg.behavior.browser_path.as_deref(), Some("C:\\chrome.exe"));
         assert_eq!(
