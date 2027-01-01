@@ -49,7 +49,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}", "config.example.toml", "setup-task.ps1", "README.md", "LICENSE" -DestinationPath "${{ matrix.asset }}"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}", "target/${{ matrix.target }}/release/tiktok-streakw.exe", "config.example.toml", "setup-task.ps1", "README.md", "LICENSE" -DestinationPath "${{ matrix.asset }}"
 
       - name: Package Unix archive
         if: runner.os != 'Windows'

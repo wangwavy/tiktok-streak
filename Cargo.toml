@@ -2,6 +2,7 @@
 name = "tiktok-streak"
 version = "0.4.0"
 edition = "2024"
+default-run = "tiktok-streak"
 description = "Fast, headless cross-platform Rust TikTok streak saver speaking CDP directly to Chrome/Edge/Chromium"
 
 [dependencies]

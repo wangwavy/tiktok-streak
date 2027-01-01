@@ -557,6 +557,23 @@ fn is_not_found_output(stderr: &str, stdout: &str) -> bool {
         || combined.contains("0x80070002")
 }
 
+/// The console-less launcher next to `exe_path`, if it is there. A task that starts the console
+/// binary directly pops up a visible window on every run (Task Scheduler's `Hidden` doesn't prevent
+/// that), so scheduled runs go through `tiktok-streakw.exe` instead.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn background_launcher(exe_path: &Path) -> std::path::PathBuf {
+    let launcher = exe_path.with_file_name(if cfg!(windows) {
+        "tiktok-streakw.exe"
+    } else {
+        "tiktok-streakw"
+    });
+    if launcher.is_file() {
+        launcher
+    } else {
+        exe_path.to_path_buf()
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn install_task(
     cfg: &ScheduleConfig,
@@ -567,7 +584,7 @@ pub fn install_task(
     let user_id = current_windows_user_id();
     let xml = build_windows_task_xml(
         cfg,
-        exe_path,
+        &background_launcher(exe_path),
         base_dir,
         run_timeout_secs,
         user_id.as_deref(),
@@ -1203,6 +1220,25 @@ mod tests {
         )
         .unwrap();
         assert!(!late_xml.contains("<Repetition>"));
+    }
+
+    #[test]
+    fn scheduled_runs_use_the_window_less_launcher_when_it_exists() {
+        let dir = std::env::temp_dir().join(format!("ts_launcher_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (main_name, launcher_name) = if cfg!(windows) {
+            ("tiktok-streak.exe", "tiktok-streakw.exe")
+        } else {
+            ("tiktok-streak", "tiktok-streakw")
+        };
+        let exe = dir.join(main_name);
+        std::fs::write(&exe, "").unwrap();
+        // Without the launcher the console binary is used as is
+        assert_eq!(background_launcher(&exe), exe);
+        let launcher = dir.join(launcher_name);
+        std::fs::write(&launcher, "").unwrap();
+        assert_eq!(background_launcher(&exe), launcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
