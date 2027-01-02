@@ -1,4 +1,8 @@
-<h1 align="center">🔥<br />TikTokStreak</h1>
+<p align="center">
+  <img src="./assets/logo.svg" width="96" height="96" alt="TikTokStreak logo" />
+</p>
+
+<h1 align="center">TikTokStreak</h1>
 
 <p align="center">Automatically keep your TikTok streaks alive in the background using the browser you already have.</p>
 
