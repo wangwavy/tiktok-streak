@@ -1,106 +1,160 @@
-# TikTokStreak
+<h1 align="center">🔥<br />TikTokStreak</h1>
 
-[![CI](https://github.com/wangwavy/tiktok-streak/actions/workflows/ci.yml/badge.svg)](https://github.com/wangwavy/tiktok-streak/actions/workflows/ci.yml)
-![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)
-![Windows, macOS, Linux, Docker](https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)
-[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+<p align="center">Automatically keep your TikTok streaks alive in the background using the browser you already have.</p>
 
-Automatically keeps your TikTok streaks alive. Once a day it opens TikTok in the background, using the browser you already have, and messages the friends and group chats you picked.
+<p align="center">
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#docker">Docker</a> ·
+  <a href="#development">Development</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="#license">License</a>
+</p>
+
+TikTokStreak opens TikTok once a day in a headless browser and messages the friends and group chats you pick. It speaks Chrome DevTools Protocol directly to Chrome, Edge, Chromium, or Brave with no WebDriver, Playwright, or Node runtime.
+
+- **Runs on its own.** Registers with Windows Task Scheduler, macOS launchd, or Linux systemd/cron to run at `00:01`. If your computer is off, it catches up when you log in, and failed runs retry every hour for the rest of the day.
+- **Locks onto permanent IDs.** Saves TikTok user and conversation IDs so friend handle or nickname changes do not break your streaks.
+- **Checks before sending.** Confirms whose chat is open before typing, records each send on disk before clicking, and verifies the bubble stayed sent so crashes or retries do not double-send.
+- **Quiet on desktop.** Scheduled runs on Windows launch through `tiktok-streakw.exe` with no console window, so nothing pops up.
+- **Works on a server too.** Includes a built-in `daemon` loop and Dockerfile for 24/7 headless Linux hosts.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.89+ and Chrome, Edge, Chromium or Brave.
+You need:
+
+- [Rust](https://rustup.rs) 1.89 or newer (or a prebuilt binary from [Releases](https://github.com/wangwavy/tiktok-streak/releases)). On Linux, building from source also needs a C compiler (`sudo apt install build-essential`).
+- Chrome, Edge, Chromium, or Brave.
+
+### 1. Get the app
 
 ```bash
-git clone https://github.com/wangwavy/tiktok-streak
-cd tiktok-streak
-cargo install --path . --locked
+cargo install --git https://github.com/wangwavy/tiktok-streak --locked
 ```
 
-## Set up
+This installs `tiktok-streak` (and `tiktok-streakw.exe` on Windows).
 
-Run these from the `tiktok-streak` folder, where your settings and session are saved.
+### 2. Sign in and pick chats
+
+Make a folder for your config and session, open a terminal in it, and run:
 
 ```bash
-# Sign in and schedule the daily run
 tiktok-streak login
-
-# Pick who to message
 tiktok-streak add @somefriend
 tiktok-streak add --group "My Group"
+```
 
-# Send today's messages now
+### 3. Start it
+
+Run this in the same folder to send today's messages and install the daily schedule:
+
+```bash
 tiktok-streak run
 ```
 
-It then runs every day at 00:01. If your computer is off, it runs after you next log in. On Windows the scheduled run goes through `tiktok-streakw.exe`, which has no console window, so nothing pops up.
+It then runs every day at `00:01` local time. On Linux with systemd, user timers only run while you are logged in unless you run `loginctl enable-linger` once.
 
 ## Commands
 
 | Command | What it does |
-| --- | --- |
-| `status` | Show your session, schedule and today's sends |
-| `list` | List the chats in your inbox |
-| `disable @somefriend` | Pause a friend (`enable` to resume) |
-| `remove @somefriend` | Remove a friend |
-| `set-message @somefriend "hey"` | Give a friend their own message |
-| `run --headed` | Send with the browser visible, to see what fails |
-| `relogin` | Sign in again or switch accounts |
+| :--- | :--- |
+| `login` | Open a visible browser once to sign in and save your session |
+| `relogin` | Clear the saved session and sign in again |
+| `logout` | Delete the saved `.profile` session |
+| `add @somefriend` | Add a friend using permanent TikTok IDs (`--group "Name"` for groups) |
+| `remove @somefriend` | Remove a friend or group from `config.toml` |
+| `disable @somefriend` | Pause a friend or group (`enable` to resume) |
+| `set-message @somefriend "hey"` | Set a per-target message (`--clear` to revert) |
+| `run` | Send today's messages and sync the daily schedule |
+| `run --headed` | Send with the browser visible to see what happens |
+| `status` | Show your session, schedule, and today's sends |
+| `list` | List conversations in your inbox with their IDs |
+| `resolve @somefriend` | Look up a handle's permanent numeric user ID |
+| `schedule status` | Check, install, or remove the OS scheduled task |
+| `daemon` | Run the built-in 24/7 scheduler loop |
 
-Run `tiktok-streak --help` for the rest.
+Pass `--dir <path>` to point any command at another folder. Run `tiktok-streak --help` for all flags.
 
 ## Settings
 
-Use `tiktok-streak config set <key> <value>`, or edit the file with `tiktok-streak config edit`.
+Change settings with `tiktok-streak config set <key> <value>`, inspect them with `tiktok-streak config show`, or edit the file with `tiktok-streak config edit`.
 
 | Key | Default | What it does |
-| --- | --- | --- |
-| `message` | `🔥` | Message to send |
-| `schedule.time` | `00:01` | Daily send time, 24-hour |
-| `schedule.enabled` | `true` | Turn the daily run on or off |
-| `notifications.webhook_url` | none | Discord, Slack or ntfy alert when a run fails |
+| :--- | :--- | :--- |
+| `message` | `🔥` | Default message to send |
+| `schedule.time` | `00:01` | Daily send time, 24-hour local time. Scheduled runs send nothing before it |
+| `schedule.enabled` | `true` | Turn the OS daily task on or off (`daemon` ignores this) |
+| `schedule.run_on_boot` | `true` | Catch up missed runs after login or boot |
+| `behavior.verify_delivery` | `true` | Check sent bubbles for TikTok failure icons after settling |
+| `notifications.webhook_url` | none | HTTPS Discord, Slack, or ntfy webhook for alerts (at most one failure alert per day on scheduled runs) |
 
-See [`config.example.toml`](config.example.toml) for every option.
+See [`config.example.toml`](./config.example.toml) for every option.
 
 ## Docker
 
-<details>
-<summary>Run it on a server</summary>
-
-Sign in on a Linux desktop first. The container can't read a session saved on Windows or macOS.
+Sign in on a Linux desktop first. The container cannot decrypt a browser profile saved on Windows or macOS.
 
 ```bash
 mkdir data
-export TIKTOK_STREAK_NO_SANDBOX=1
 tiktok-streak --dir data config set schedule.enabled false
 tiktok-streak --dir data login
 tiktok-streak --dir data add @somefriend
 ```
 
-Copy `data` into the repo folder on the server, set `TZ` in `docker-compose.yml` to your timezone, then start it:
+Copy `data` into the repo folder on your server, set `TZ` in [`docker-compose.yml`](./docker-compose.yml) to your timezone, then start the container:
 
 ```bash
 sudo chown -R 10001:10001 data
 docker compose up -d --build
 ```
 
-</details>
+To run the container as your own user instead of `10001`, put `UID=<id>` and `GID=<id>` in a `.env` file next to `docker-compose.yml`.
 
 ## Performance
 
 | 8 chats, Windows 11 | Original | TikTokStreak | Speedup |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :--- |
 | Full run | ~240 s | **~11 s** | ~22x |
-| Already sent today | ~1,800 ms | **41 ms** | ~44x |
-| `status` | ~2,500 ms | **948 ms** | ~2.6x |
+| Already sent today | ~1,800 ms | **~30 ms** | ~60x |
+| `status` | ~2,500 ms | **~950 ms** | ~2.6x |
 
-The original is a mobile app, so its full run was timed on a desktop port.
+The original project is a mobile app, so its full run was timed on a desktop port.
+
+## Development
+
+```bash
+git clone https://github.com/wangwavy/tiktok-streak
+cd tiktok-streak
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+```
+
+`cargo test` runs unit tests, CLI tests, and headless browser tests against a fake inbox ([`tests/mock_inbox.html`](./tests/mock_inbox.html)). It never opens TikTok. If no supported browser is installed, the browser tests are skipped.
+
+Any test against real TikTok must go to your own account first, never to a friend. Keep test data in a separate folder so your real config, session, and schedule stay untouched:
+
+```bash
+mkdir ../streak-test
+tiktok-streak --dir ../streak-test config set schedule.enabled false
+tiktok-streak --dir ../streak-test login
+
+# Open a chat with yourself on TikTok first
+tiktok-streak --dir ../streak-test add @yourself
+
+# Confirm your own handle is the only target before sending
+tiktok-streak --dir ../streak-test config show
+tiktok-streak --dir ../streak-test run --no-schedule-sync --message "test"
+```
 
 ## Limits
 
-- It can't solve CAPTCHAs or renew an expired session. Run `tiktok-streak relogin` when that happens.
+- It cannot solve CAPTCHAs or renew an expired session. Run `tiktok-streak relogin` when that happens.
 - It sends text and emoji, not stickers.
+- It only sends when it is certain whose chat is open. A friend is matched by the `@handle` TikTok shows in the chat; if that handle is missing or changed, TikTok is asked once who it belongs to.
+- A group chat has no handle, so it is matched by its name. If another chat shares that name, nothing is sent to that group. If its open title differs from its inbox row name, it is opened twice to confirm, which requires another chat in the same run (or setting that title as the target's `label`).
 
-## Credits
+## License
 
-Based on [Jon2G/TiktokStreakSaver](https://github.com/Jon2G/TiktokStreakSaver). [MIT license](LICENSE).
+Based on [Jon2G/TiktokStreakSaver](https://github.com/Jon2G/TiktokStreakSaver). Released under the [MIT License](./LICENSE), © 2024 jon2g, © 2027 wangwavy.

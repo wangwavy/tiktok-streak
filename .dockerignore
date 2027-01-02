@@ -1,10 +1,17 @@
 .git/
+.github/
+tests/
 target/
 .profile/
+.profile.old/
+.env
+.env.*
+.last-alert
 config.toml
 state.json
 .run.lock
 *.log
 *.log.prev
+*.png
 *.tmp*
 data/

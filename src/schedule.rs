@@ -1,6 +1,6 @@
 use crate::config::{ScheduleConfig, validate_task_name};
 use anyhow::{Context, Result, anyhow};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn platform_scheduler_name() -> &'static str {
@@ -11,6 +11,16 @@ pub fn platform_scheduler_name() -> &'static str {
     } else {
         "Linux systemd/cron"
     }
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn reject_xml_control_chars(label: &str, input: &str) -> Result<()> {
+    if input.bytes().any(|b| b < 0x20) {
+        return Err(anyhow!(
+            "{label} cannot contain ASCII control characters: {input:?}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -27,6 +37,131 @@ fn xml_escape(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn text_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = &text[text.find(start)? + start.len()..];
+    Some(&rest[..rest.find(end)?])
+}
+
+/// The folder in an installed task, one function for each format written below.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn folder_in_windows_xml(xml: &str) -> Option<String> {
+    text_between(xml, "<WorkingDirectory>", "</WorkingDirectory>").map(xml_unescape)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn folder_in_plist(plist: &str) -> Option<String> {
+    let rest = &plist[plist.find("<key>WorkingDirectory</key>")?..];
+    text_between(rest, "<string>", "</string>").map(xml_unescape)
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn folder_in_systemd_unit(unit: &str) -> Option<String> {
+    let line = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("WorkingDirectory="))?;
+    Some(line.replace("%%", "%"))
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn parse_posix_single_quoted(input: &str) -> Option<(String, &str)> {
+    let mut rest = input.strip_prefix('\'')?;
+    let mut out = String::new();
+    while let Some(end) = rest.find('\'') {
+        out.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        if let Some(after_escaped) = rest.strip_prefix("\\''") {
+            out.push('\'');
+            rest = after_escaped;
+        } else {
+            return Some((out, rest));
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn folder_in_crontab(crontab: &str, task_name: &str) -> Option<String> {
+    let line = crontab
+        .lines()
+        .skip_while(|l| !is_crontab_marker(l, "BEGIN", task_name))
+        .nth(1)?
+        .replace("\\%", "%");
+    // Skip the 5 cron schedule fields (`M H * * * `), then parse `<exe> --dir <folder> run --retry`
+    let mut rest = line.trim_start();
+    for _ in 0..5 {
+        let idx = rest.find(char::is_whitespace)?;
+        rest = rest[idx..].trim_start();
+    }
+    let (_, after_exe) = parse_posix_single_quoted(rest)?;
+    let after_flag = after_exe.strip_prefix(" --dir ")?;
+    let (folder, after_folder) = parse_posix_single_quoted(after_flag)?;
+    after_folder.starts_with(" run --retry").then_some(folder)
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn is_crontab_marker(line: &str, kind: &str, task_name: &str) -> bool {
+    line.trim()
+        .strip_prefix(&format!("# {kind} tiktok-streak:"))
+        .is_some_and(|name| name.eq_ignore_ascii_case(task_name))
+}
+
+/// What is installed under a task name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Installed {
+    Nothing,
+    /// The task of this folder.
+    Ours,
+    /// The task of another folder, which must not be replaced or removed by accident.
+    OtherFolder(PathBuf),
+}
+
+/// An error means that nobody knows whose task it is, so it has to be left alone as well.
+pub fn installed_task(task_name: &str, base_dir: &Path) -> Result<Installed> {
+    validate_task_name(task_name)?;
+    let Some(folder) = installed_folder(task_name)? else {
+        return Ok(Installed::Nothing);
+    };
+    if folder.is_empty() {
+        return Err(anyhow!(
+            "The scheduled task '{task_name}' doesn't say which folder it belongs to. If it is the one of this folder, pass `--force` to `schedule install` or `schedule remove`."
+        ));
+    }
+    let folder = PathBuf::from(folder);
+    let is_same = match (folder.canonicalize(), base_dir.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => folder == base_dir,
+    };
+    Ok(if is_same {
+        Installed::Ours
+    } else {
+        Installed::OtherFolder(folder)
+    })
+}
+
+/// Explains why the task of `folder` was left alone.
+pub fn other_folder_note(task_name: &str, folder: &Path) -> String {
+    let folder_name = folder.display();
+    if !folder.is_dir() {
+        return format!(
+            "The scheduled task '{task_name}' belongs to {folder_name}, which is not there now. If you moved that folder here, run `tiktok-streak schedule install --force` once."
+        );
+    }
+    format!(
+        "The scheduled task '{task_name}' belongs to {folder_name}. To schedule this folder too, give it a name of its own with `tiktok-streak config set schedule.task_name <name>`."
+    )
 }
 
 /// Quotes a single argument according to Windows `CommandLineToArgvW` rules.
@@ -124,6 +259,16 @@ pub fn quote_systemd_arg(arg: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Time for a `run --retry`: wait for another command, all attempts, and the waits in between.
+fn all_attempts_secs(cfg: &ScheduleConfig, run_timeout_secs: u64) -> u64 {
+    let retries = u64::from(cfg.retry_count);
+    run_timeout_secs
+        .saturating_add(120)
+        .saturating_mul(retries + 1)
+        .saturating_add(retries * u64::from(cfg.retry_interval_mins) * 60)
+        .saturating_add(run_timeout_secs + crate::LOGIN_SECS)
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn current_windows_user_id() -> Option<String> {
     let user = std::env::var("USERNAME").ok()?;
@@ -145,7 +290,7 @@ pub fn current_windows_user_id() -> Option<String> {
 ///   catch-up repetition (stops before midnight so custom daytime schedules never fire early)
 /// - Optional LogonTrigger with `<UserId>` before `<Delay>` (non-elevated compatible)
 /// - `StartWhenAvailable = true`, `RunOnlyIfNetworkAvailable = false` (retries handle offline wake), `IgnoreNew`
-/// - `ExecutionTimeLimit` with room for every retry (minimum 10 min)
+/// - `ExecutionTimeLimit` with room for every retry
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_windows_task_xml(
     cfg: &ScheduleConfig,
@@ -164,16 +309,23 @@ pub fn build_windows_task_xml(
     let remaining_hours = 23u8.saturating_sub(hour);
     let repetition_block = if remaining_hours > 0 {
         format!(
-            "      <Repetition>\n        <Interval>PT1H</Interval>\n        <Duration>PT{remaining_hours}H</Duration>\n        <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n"
+            "      <Repetition>\n        <Interval>PT1H</Interval>\n        <Duration>PT{remaining_hours}H1M</Duration>\n        <StopAtDurationEnd>false</StopAtDurationEnd>\n      </Repetition>\n"
         )
     } else {
         String::new()
     };
 
+    let exe_str = exe_path.display().to_string();
+    let dir_str = base_dir.display().to_string();
+    reject_xml_control_chars("Executable path", &exe_str)?;
+    reject_xml_control_chars("Working directory", &dir_str)?;
+    if let Some(u) = user_id {
+        reject_xml_control_chars("Windows user ID", u)?;
+    }
     let log_file = base_dir.join("last-run.log");
     let args = format!(
         "--dir {} run --retry --log-file {}",
-        quote_windows_arg(&base_dir.display().to_string()),
+        quote_windows_arg(&dir_str),
         quote_windows_arg(&log_file.display().to_string())
     );
 
@@ -208,12 +360,7 @@ pub fn build_windows_task_xml(
         String::new()
     };
 
-    let retries = u64::from(cfg.retry_count);
-    let exec_limit_secs = run_timeout_secs
-        .saturating_add(120)
-        .saturating_mul(retries + 1)
-        .saturating_add(retries * u64::from(cfg.retry_interval_mins) * 60)
-        .max(600);
+    let exec_limit_secs = all_attempts_secs(cfg, run_timeout_secs);
     let wake = if cfg.wake_to_run { "true" } else { "false" };
     let exe_xml = xml_escape(&exe_path.display().to_string());
     let args_xml = xml_escape(&args);
@@ -290,8 +437,8 @@ pub fn macos_launchd_label(task_name: &str) -> Result<String> {
     ))
 }
 
-/// Generates a macOS LaunchAgent `.plist` with `StartCalendarInterval` (daily at `schedule.time`)
-/// and optional `RunAtLoad = true` for first-login catch-up.
+/// Generates a macOS LaunchAgent `.plist` with `StartCalendarInterval` (at `schedule.time` and every
+/// hour after it, so that a morning without internet doesn't lose the day) and optional `RunAtLoad = true` for first-login catch-up.
 /// Note: `RunAtLoad` fires immediately on login/load without `boot_delay_secs`; stdout/stderr go
 /// to `/dev/null` because `run --log-file` writes its own rotated `last-run.log`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -302,6 +449,17 @@ pub fn build_macos_launchd_plist(
 ) -> Result<String> {
     cfg.validate()?;
     let (hour, minute) = cfg.parse_hh_mm()?;
+    let times: String = (hour..24)
+        .map(|hour| {
+            format!(
+                "    <dict><key>Hour</key><integer>{hour}</integer><key>Minute</key><integer>{minute}</integer></dict>\n"
+            )
+        })
+        .collect();
+    let exe_str = exe_path.display().to_string();
+    let dir_str = base_dir.display().to_string();
+    reject_xml_control_chars("Executable path", &exe_str)?;
+    reject_xml_control_chars("Working directory", &dir_str)?;
     let label = macos_launchd_label(&cfg.task_name)?;
     let log_file = base_dir.join("last-run.log");
     let run_at_load = if cfg.run_on_boot {
@@ -330,12 +488,8 @@ pub fn build_macos_launchd_plist(
   <key>WorkingDirectory</key>
   <string>{dir}</string>
   <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key>
-    <integer>{hour}</integer>
-    <key>Minute</key>
-    <integer>{minute}</integer>
-  </dict>
+  <array>
+{times}  </array>
   <key>RunAtLoad</key>
   {run_at_load}
   <key>ProcessType</key>
@@ -365,7 +519,8 @@ pub fn linux_systemd_unit_name(task_name: &str) -> Result<String> {
     Ok(format!("tiktok-streak-{}", task_name.to_ascii_lowercase()))
 }
 
-/// Generates a Linux systemd `--user` `.service` unit (`Type=exec` supports `Restart=on-failure`).
+/// Generates a Linux systemd `--user` `.service` unit. `run --retry` repeats failed runs, and systemd
+/// only steps in when the program crashes or hangs.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn build_linux_systemd_service(
     cfg: &ScheduleConfig,
@@ -375,48 +530,54 @@ pub fn build_linux_systemd_service(
 ) -> Result<String> {
     cfg.validate()?;
     let log_file = base_dir.join("last-run.log");
-    let exe_q = quote_systemd_arg(&exe_path.display().to_string())?;
+    let exe = exe_path.display().to_string();
+    // systemd doesn't unescape these in the name of the program itself
+    if exe.contains(['$', '\\', '"', '\'']) {
+        return Err(anyhow!(
+            "systemd can't start a program from {exe}. Move it to a folder without $, \\ or quotes in its name."
+        ));
+    }
+    let exe_q = quote_systemd_arg(&exe)?;
     let dir_q = quote_systemd_arg(&base_dir.display().to_string())?;
     let dir_raw = escape_systemd_path(&base_dir.display().to_string())?;
     let log_q = quote_systemd_arg(&log_file.display().to_string())?;
-    let timeout_secs = run_timeout_secs.saturating_add(120).max(300);
-
-    let (unit_limits, restart_cfg) = if cfg.retry_count > 0 {
-        let retry_secs = u64::from(cfg.retry_interval_mins) * 60;
-        let burst = u32::from(cfg.retry_count) + 1;
-        let interval = retry_secs
-            .saturating_add(timeout_secs)
-            .saturating_mul(u64::from(cfg.retry_count) + 1)
-            .saturating_add(60);
-        (
-            format!("StartLimitBurst={burst}\nStartLimitIntervalSec={interval}\n"),
-            format!("Restart=on-failure\nRestartSec={retry_secs}\n"),
-        )
+    let limit_secs = all_attempts_secs(cfg, run_timeout_secs);
+    let restart_secs = u64::from(cfg.retry_interval_mins) * 60;
+    // The hourly starts of the timer count too, so a longer time would block them, for days even
+    let start_limit_secs = ((limit_secs + restart_secs) * 4).min(2 * 3600);
+    let restart = if cfg.retry_count > 0 {
+        "on-abnormal"
     } else {
-        (String::new(), "Restart=no\n".to_string())
+        "no"
     };
 
     Ok(format!(
         "[Unit]\n\
          Description=TikTokStreak automated streak runner ({task})\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\
-         {unit_limits}\n\
+         StartLimitBurst=4\n\
+         StartLimitIntervalSec={start_limit_secs}\n\n\
          [Service]\n\
          Type=exec\n\
          WorkingDirectory={dir_raw}\n\
-         ExecStart={exe_q} --dir {dir_q} run --log-file {log_q}\n\
-         RuntimeMaxSec={timeout_secs}\n\
-         {restart_cfg}",
+         ExecStart={exe_q} --dir {dir_q} run --retry --log-file {log_q}\n\
+         RuntimeMaxSec={limit_secs}\n\
+         Restart={restart}\n\
+         RestartSec={restart_secs}\n",
         task = cfg.task_name
     ))
 }
 
-/// Generates a Linux systemd `--user` `.timer` unit with `Persistent=true` catch-up.
+/// Generates a Linux systemd `--user` `.timer` unit with `Persistent=true` catch-up. It also fires
+/// every hour for the rest of the day, in case the earlier runs had no internet.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn build_linux_systemd_timer(cfg: &ScheduleConfig) -> Result<String> {
     cfg.validate()?;
     let (hour, minute) = cfg.parse_hh_mm()?;
+    let hours = if hour < 23 {
+        format!("{hour:02}..23")
+    } else {
+        "23".to_string()
+    };
     let unit = linux_systemd_unit_name(&cfg.task_name)?;
     let boot_line = if cfg.run_on_boot {
         format!("OnStartupSec={}s\n", cfg.boot_delay_secs.max(1))
@@ -428,7 +589,7 @@ pub fn build_linux_systemd_timer(cfg: &ScheduleConfig) -> Result<String> {
         "[Unit]\n\
          Description=TikTokStreak daily schedule ({task})\n\n\
          [Timer]\n\
-         OnCalendar=*-*-* {hour:02}:{minute:02}:00\n\
+         OnCalendar=*-*-* {hours}:{minute:02}:00\n\
          {boot_line}\
          Persistent=true\n\
          AccuracySec=30s\n\
@@ -451,7 +612,7 @@ pub fn build_crontab_block(
     let (hour, minute) = cfg.parse_hh_mm()?;
     let log_file = base_dir.join("last-run.log");
     let run_cmd = format!(
-        "{} --dir {} run --retry --log-file {}",
+        "{} --dir {} run --retry --log-file {} >/dev/null 2>&1",
         quote_posix_arg(&exe_path.display().to_string())?,
         quote_posix_arg(&base_dir.display().to_string())?,
         quote_posix_arg(&log_file.display().to_string())?,
@@ -460,7 +621,13 @@ pub fn build_crontab_block(
 
     let begin = format!("# BEGIN tiktok-streak:{}", cfg.task_name);
     let end = format!("# END tiktok-streak:{}", cfg.task_name);
-    let mut lines = vec![begin, format!("{minute} {hour} * * * {run_cmd}")];
+    // Every hour for the rest of the day, in case the earlier runs had no internet
+    let hours = if hour < 23 {
+        format!("{hour}-23")
+    } else {
+        "23".to_string()
+    };
+    let mut lines = vec![begin, format!("{minute} {hours} * * * {run_cmd}")];
     if cfg.run_on_boot {
         if cfg.boot_delay_secs > 0 {
             lines.push(format!(
@@ -484,7 +651,7 @@ pub fn remove_crontab_block(existing: &str, task_name: &str) -> Result<(String, 
     let mut inside = false;
     let mut removed = false;
     for line in existing.lines() {
-        if line.trim() == begin {
+        if is_crontab_marker(line, "BEGIN", task_name) {
             if inside {
                 return Err(anyhow!(
                     "Malformed crontab: nested `{begin}` marker without matching `{end}`"
@@ -495,7 +662,7 @@ pub fn remove_crontab_block(existing: &str, task_name: &str) -> Result<(String, 
             continue;
         }
         if inside {
-            if line.trim() == end {
+            if is_crontab_marker(line, "END", task_name) {
                 inside = false;
             }
             continue;
@@ -561,7 +728,7 @@ fn is_not_found_output(stderr: &str, stdout: &str) -> bool {
 /// binary directly pops up a visible window on every run (Task Scheduler's `Hidden` doesn't prevent
 /// that), so scheduled runs go through `tiktok-streakw.exe` instead.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn background_launcher(exe_path: &Path) -> std::path::PathBuf {
+pub fn background_launcher(exe_path: &Path) -> PathBuf {
     let launcher = exe_path.with_file_name(if cfg!(windows) {
         "tiktok-streakw.exe"
     } else {
@@ -589,11 +756,18 @@ pub fn install_task(
         run_timeout_secs,
         user_id.as_deref(),
     )?;
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let tmp_xml = std::env::temp_dir().join(format!(
         "tiktok-streak-task-{}-{}.xml",
         cfg.task_name,
         std::process::id()
     ));
+    let _guard = TempFileGuard(tmp_xml.clone());
     std::fs::write(&tmp_xml, encode_utf16le_bom(&xml))
         .with_context(|| format!("Failed to write temp task XML {}", tmp_xml.display()))?;
 
@@ -601,8 +775,6 @@ pub fn install_task(
         .args(["/Create", "/F", "/TN", &cfg.task_name, "/XML"])
         .arg(&tmp_xml)
         .output();
-
-    let _ = std::fs::remove_file(&tmp_xml);
 
     let output = output.context("Failed to execute schtasks.exe")?;
     if !output.status.success() {
@@ -629,7 +801,7 @@ fn windows_task_not_found(task_name: &str, stderr: &str, stdout: &str) -> bool {
         return false;
     }
     let ps_cmd = format!(
-        "if (Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 2 }}"
+        "if (Get-ScheduledTask -TaskPath '\\' -TaskName '{task_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 2 }}"
     );
     Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
@@ -662,32 +834,62 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
     ))
 }
 
-#[cfg(target_os = "windows")]
-pub fn remove_task(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    remove_task_by_name(&cfg.task_name)
+/// Decodes Windows Task Scheduler XML bytes (UTF-16LE with BOM, or UTF-8).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_windows_task_xml(bytes: &[u8]) -> String {
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string()
+    }
 }
 
+/// The folder of the installed task, `None` if there is no task with this name. Empty if the task
+/// doesn't tell.
 #[cfg(target_os = "windows")]
-pub fn task_exists(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    let output = Command::new("schtasks.exe")
-        .args(["/Query", "/TN", &cfg.task_name])
+fn installed_folder(task_name: &str) -> Result<Option<String>> {
+    // Task Scheduler keeps the XML here. What schtasks.exe prints is in the old console encoding,
+    // which replaces letters by similar ones.
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let file = PathBuf::from(windows)
+        .join("System32")
+        .join("Tasks")
+        .join(task_name);
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let xml = decode_windows_task_xml(&bytes);
+            return Ok(Some(folder_in_windows_xml(&xml).unwrap_or_default()));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {}
+    }
+    let ps_cmd = format!(
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; try {{ $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{task_name}' }} catch {{ if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {{ exit 2 }}; throw }}; $a = @($t.Actions); if ($a.Count -gt 0 -and $a[0].WorkingDirectory) {{ Write-Output $a[0].WorkingDirectory }}"
+    );
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
         .output()
-        .context("Failed to execute schtasks.exe")?;
-    if output.status.success() {
-        return Ok(true);
+        .context("Failed to execute powershell.exe")?;
+    if output.status.code() == Some(2) {
+        return Ok(None);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if windows_task_not_found(&cfg.task_name, &stderr, &stdout) {
-        return Ok(false);
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Could not read the scheduled task '{task_name}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    Err(anyhow!(
-        "schtasks /Query failed ({}): {} {}",
-        output.status,
-        stdout.trim(),
-        stderr.trim()
+    let folder = String::from_utf8_lossy(&output.stdout);
+    Ok(Some(
+        folder.trim_start_matches('\u{feff}').trim().to_string(),
     ))
 }
 
@@ -719,12 +921,12 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
 // ───────────────────────────── macOS implementation ─────────────────────────────
 
 #[cfg(target_os = "macos")]
-fn macos_plist_path(task_name: &str) -> Result<std::path::PathBuf> {
+fn macos_plist_path(task_name: &str) -> Result<PathBuf> {
     let label = macos_launchd_label(task_name)?;
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .ok_or_else(|| anyhow!("HOME is not set"))?;
-    Ok(std::path::PathBuf::from(home)
+    Ok(PathBuf::from(home)
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{label}.plist")))
@@ -765,6 +967,30 @@ fn unload_macos_agent(domain: &str, label: &str, plist_path: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn write_atomic_scheduler_file(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("Failed creating {}", tmp.display()))?;
+        f.write_all(content)
+            .with_context(|| format!("Failed writing {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("Failed syncing {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed replacing {}", path.display())
+    })?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub fn install_task(
     cfg: &ScheduleConfig,
@@ -774,18 +1000,13 @@ pub fn install_task(
 ) -> Result<()> {
     let plist_path = macos_plist_path(&cfg.task_name)?;
     let label = macos_launchd_label(&cfg.task_name)?;
-    let existed_before = plist_path.exists();
+    let previous = std::fs::read(&plist_path).ok();
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed creating {}", parent.display()))?;
     }
     let content = build_macos_launchd_plist(cfg, exe_path, base_dir)?;
-    let tmp = plist_path.with_extension(format!("plist.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content).with_context(|| format!("Failed writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &plist_path).with_context(|| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Failed replacing {}", plist_path.display())
-    })?;
+    write_atomic_scheduler_file(&plist_path, content.as_bytes())?;
 
     let domain = macos_gui_domain();
     unload_macos_agent(&domain, &label, &plist_path);
@@ -794,11 +1015,22 @@ pub fn install_task(
         .args(["enable", &format!("{domain}/{label}")])
         .output();
 
-    let out = Command::new("launchctl")
-        .args(["bootstrap", &domain])
-        .arg(&plist_path)
-        .output()
-        .context("Failed to execute launchctl")?;
+    let bootstrap = || {
+        Command::new("launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&plist_path)
+            .output()
+            .context("Failed to execute launchctl")
+    };
+    let mut out = bootstrap()?;
+    // The agent that was just unloaded can take a moment to be gone
+    for _ in 0..5 {
+        if out.status.success() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        out = bootstrap()?;
+    }
     if !out.status.success() {
         // Fallback for older macOS / headless SSH sessions without GUI bootstrap domain
         let legacy = Command::new("launchctl")
@@ -806,9 +1038,19 @@ pub fn install_task(
             .arg(&plist_path)
             .output()
             .context("Failed to execute launchctl load")?;
-        if !legacy.status.success() {
-            if !existed_before {
-                let _ = std::fs::remove_file(&plist_path);
+        // `load` also ends without an error when it did nothing
+        let is_loaded = Command::new("launchctl")
+            .args(["list", &label])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !legacy.status.success() || !is_loaded {
+            match previous {
+                Some(old) => {
+                    let _ = write_atomic_scheduler_file(&plist_path, &old);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&plist_path);
+                }
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
             let leg_err = String::from_utf8_lossy(&legacy.stderr);
@@ -844,15 +1086,14 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn remove_task(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    remove_task_by_name(&cfg.task_name)
-}
-
-#[cfg(target_os = "macos")]
-pub fn task_exists(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    Ok(macos_plist_path(&cfg.task_name)?.exists())
+fn installed_folder(task_name: &str) -> Result<Option<String>> {
+    let path = macos_plist_path(task_name)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let plist = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed reading {}", path.display()))?;
+    Ok(Some(folder_in_plist(&plist).unwrap_or_default()))
 }
 
 #[cfg(target_os = "macos")]
@@ -885,16 +1126,16 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
 // ───────────────────────────── Linux / Unix implementation ─────────────────────────────
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn systemd_user_dir() -> Result<std::path::PathBuf> {
+fn systemd_user_dir() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Ok(std::path::PathBuf::from(xdg).join("systemd").join("user"));
+        return Ok(PathBuf::from(xdg).join("systemd").join("user"));
     }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .ok_or_else(|| anyhow!("HOME is not set"))?;
-    Ok(std::path::PathBuf::from(home)
+    Ok(PathBuf::from(home)
         .join(".config")
         .join("systemd")
         .join("user"))
@@ -917,7 +1158,9 @@ fn read_user_crontab() -> Result<String> {
         .output()
         .context("Failed to execute crontab (for containers without cron/systemd, use `tiktok-streak daemon`)")?;
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        // Anything else would come back damaged when the table is written again
+        return String::from_utf8(out.stdout)
+            .context("Your crontab has characters that are not UTF-8, so it is left alone");
     }
     let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
     if stderr.contains("no crontab") {
@@ -926,15 +1169,23 @@ fn read_user_crontab() -> Result<String> {
     Err(anyhow!("crontab -l failed: {}", stderr.trim()))
 }
 
+/// The crontab, which is empty where there is no cron or the user may not use it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_crontab_if_any() -> Result<String> {
+    read_user_crontab().or_else(|err| {
+        let no_cron = err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if no_cron || err.to_string().contains("not allowed") {
+            return Ok(String::new());
+        }
+        Err(err)
+    })
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn write_atomic_unit(path: &Path, content: &str) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content).with_context(|| format!("Failed writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("Failed replacing {}", path.display())
-    })?;
-    Ok(())
+    write_atomic_scheduler_file(path, content.as_bytes())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -978,26 +1229,28 @@ pub fn install_task(
         let unit = linux_systemd_unit_name(&cfg.task_name)?;
         let service_path = dir.join(format!("{unit}.service"));
         let timer_path = dir.join(format!("{unit}.timer"));
-        let svc_existed = service_path.exists();
-        let tmr_existed = timer_path.exists();
+        let prev_svc = std::fs::read(&service_path).ok();
+        let prev_tmr = std::fs::read(&timer_path).ok();
 
         let service_body = build_linux_systemd_service(cfg, exe_path, base_dir, run_timeout_secs)?;
         let timer_body = build_linux_systemd_timer(cfg)?;
+        let restore = |path: &Path, prev: &Option<Vec<u8>>| match prev {
+            Some(old) => {
+                let _ = write_atomic_scheduler_file(path, old);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        };
         write_atomic_unit(&service_path, &service_body)?;
         if let Err(err) = write_atomic_unit(&timer_path, &timer_body) {
-            if !svc_existed {
-                let _ = std::fs::remove_file(&service_path);
-            }
+            restore(&service_path, &prev_svc);
             return Err(err);
         }
 
         let rollback = || {
-            if !svc_existed {
-                let _ = std::fs::remove_file(&service_path);
-            }
-            if !tmr_existed {
-                let _ = std::fs::remove_file(&timer_path);
-            }
+            restore(&service_path, &prev_svc);
+            restore(&timer_path, &prev_tmr);
         };
 
         let reload = Command::new("systemctl")
@@ -1087,39 +1340,35 @@ pub fn remove_task_by_name(task_name: &str) -> Result<bool> {
         }
     }
 
-    if let Ok(existing) = read_user_crontab() {
-        let (cleaned, had_cron) = remove_crontab_block(&existing, task_name)?;
-        if had_cron {
-            write_user_crontab(&cleaned)?;
-            removed_any = true;
-        }
+    let existing = match read_crontab_if_any() {
+        Ok(existing) => existing,
+        Err(_) if removed_any => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    let (cleaned, had_cron) = remove_crontab_block(&existing, task_name)?;
+    if had_cron {
+        write_user_crontab(&cleaned)?;
+        removed_any = true;
     }
 
     Ok(removed_any)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn remove_task(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    remove_task_by_name(&cfg.task_name)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn task_exists(cfg: &ScheduleConfig) -> Result<bool> {
-    cfg.validate()?;
-    let unit = linux_systemd_unit_name(&cfg.task_name)?;
+fn installed_folder(task_name: &str) -> Result<Option<String>> {
+    let unit = linux_systemd_unit_name(task_name)?;
     if let Ok(dir) = systemd_user_dir()
         && dir.join(format!("{unit}.timer")).exists()
     {
-        return Ok(true);
+        let service = std::fs::read_to_string(dir.join(format!("{unit}.service")));
+        let folder = folder_in_systemd_unit(&service.unwrap_or_default());
+        return Ok(Some(folder.unwrap_or_default()));
     }
-    if let Ok(existing) = read_user_crontab() {
-        let marker = format!("# BEGIN tiktok-streak:{}", cfg.task_name);
-        if existing.lines().any(|l| l.trim() == marker) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let crontab = read_crontab_if_any()?;
+    let has_block = crontab
+        .lines()
+        .any(|l| is_crontab_marker(l, "BEGIN", task_name));
+    Ok(has_block.then(|| folder_in_crontab(&crontab, task_name).unwrap_or_default()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1146,14 +1395,15 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
             )));
         }
     }
-    if let Ok(existing) = read_user_crontab() {
-        let marker = format!("# BEGIN tiktok-streak:{}", cfg.task_name);
-        if existing.lines().any(|l| l.trim() == marker) {
-            return Ok(Some(format!(
-                "Scheduler : Linux crontab\nTask      : {}\nDaily at  : {} (run_on_boot={})",
-                cfg.task_name, cfg.time, cfg.run_on_boot
-            )));
-        }
+    let existing = read_crontab_if_any()?;
+    if existing
+        .lines()
+        .any(|l| is_crontab_marker(l, "BEGIN", &cfg.task_name))
+    {
+        return Ok(Some(format!(
+            "Scheduler : Linux crontab\nTask      : {}\nDaily at  : {} (run_on_boot={})",
+            cfg.task_name, cfg.time, cfg.run_on_boot
+        )));
     }
     Ok(None)
 }
@@ -1161,7 +1411,23 @@ pub fn query_task_summary(cfg: &ScheduleConfig) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    #[test]
+    fn the_folder_is_read_back_from_every_kind_of_task() {
+        let cfg = ScheduleConfig::default();
+        let exe = Path::new("/opt/streak");
+        let folder = "/home/o'neil & <co>/100% \"my\" $streak";
+        let dir = Path::new(folder);
+        let xml = build_windows_task_xml(&cfg, exe, dir, 900, None).unwrap();
+        assert_eq!(folder_in_windows_xml(&xml).as_deref(), Some(folder));
+        let plist = build_macos_launchd_plist(&cfg, exe, dir).unwrap();
+        assert_eq!(folder_in_plist(&plist).as_deref(), Some(folder));
+        let unit = build_linux_systemd_service(&cfg, exe, dir, 900).unwrap();
+        assert_eq!(folder_in_systemd_unit(&unit).as_deref(), Some(folder));
+        let tab = upsert_crontab_block("0 1 * * * x --dir 'y' run --retry\n", &cfg, exe, dir);
+        let in_tab = folder_in_crontab(&tab.unwrap(), "tiktokstreak");
+        assert_eq!(in_tab.as_deref(), Some(folder));
+    }
 
     #[test]
     fn builds_valid_midnight_and_boot_task_xml_with_xsd_element_order() {
@@ -1183,9 +1449,9 @@ mod tests {
             "<Repetition> must precede <StartBoundary> per XSD"
         );
         assert!(xml.contains("<Interval>PT1H</Interval>"));
-        assert!(xml.contains("<Duration>PT23H</Duration>"));
+        assert!(xml.contains("<Duration>PT23H1M</Duration>"));
         assert!(xml.contains("<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT4440S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT5640S</ExecutionTimeLimit>"));
         let uid_pos = xml.find("<UserId>PC\\alice</UserId>").unwrap();
         let delay_pos = xml.find("<Delay>PT45S</Delay>").unwrap();
         assert!(uid_pos < delay_pos, "<UserId> must precede <Delay> per XSD");
@@ -1205,7 +1471,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(daytime_xml.contains("<Duration>PT14H</Duration>"));
+        assert!(daytime_xml.contains("<Duration>PT14H1M</Duration>"));
 
         let late = ScheduleConfig {
             time: "23:30".into(),
@@ -1260,7 +1526,7 @@ mod tests {
         assert!(!xml.contains("<Delay>"));
         assert!(!xml.contains("<RestartOnFailure>"));
         assert!(!xml.contains("<UserId>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT600S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT780S</ExecutionTimeLimit>"));
     }
 
     #[test]
@@ -1307,13 +1573,12 @@ mod tests {
         assert!(svc.contains("Type=exec"));
         assert!(!svc.contains("Type=oneshot"));
         assert!(svc.contains("WorkingDirectory=/home/alice/my dir 100%%\n"));
-        assert!(svc.contains("RuntimeMaxSec=300"));
-        assert!(svc.contains("Restart=on-failure"));
-        // systemd does the retrying itself
-        assert!(!svc.contains("--retry"));
-        assert!(svc.contains("RestartSec=120"));
-        assert!(svc.contains("StartLimitBurst=4"));
-        assert!(timer.contains("OnCalendar=*-*-* 00:05:00"));
+        // `--retry` also waits for another command that is open, and systemd has to let it
+        assert!(svc.contains(" run --retry --log-file "));
+        assert!(svc.contains("RuntimeMaxSec=2040\n"));
+        assert!(svc.contains("Restart=on-abnormal\nRestartSec=120\n"));
+        assert!(svc.contains("StartLimitBurst=4\nStartLimitIntervalSec=7200\n"));
+        assert!(timer.contains("OnCalendar=*-*-* 00..23:05:00"));
         assert!(timer.contains("OnStartupSec=45s"));
         assert!(timer.contains("Persistent=true"));
     }
@@ -1337,7 +1602,7 @@ mod tests {
 
         assert!(updated.contains("0 1 * * * /usr/bin/backup"));
         assert!(updated.contains("# BEGIN tiktok-streak:TikTokStreak"));
-        assert!(updated.contains("30 6 * * * '/usr/local/bin/tiktok-streak'"));
+        assert!(updated.contains("30 6-23 * * * '/usr/local/bin/tiktok-streak'"));
         assert_eq!(updated.matches(" run --retry --log-file ").count(), 2);
         assert!(updated.contains("'/home/o'\\''brien/100\\% streak'"));
         assert!(updated.contains("@reboot sleep 30 && "));
@@ -1406,5 +1671,29 @@ mod tests {
     fn encodes_utf16le_with_bom() {
         let bytes = encode_utf16le_bom("A");
         assert_eq!(bytes, vec![0xFF, 0xFE, b'A', 0x00]);
+        assert_eq!(decode_windows_task_xml(&bytes), "A");
+        assert_eq!(decode_windows_task_xml(b"<Task/>"), "<Task/>");
+    }
+
+    #[test]
+    fn folder_in_crontab_handles_tricky_quotes_and_flags_in_paths() {
+        let cfg = ScheduleConfig::default();
+        let exe = Path::new("/opt/ --dir 'fake'/streak");
+        let dir = Path::new("/home/alice' run --retry/data");
+        let tab = upsert_crontab_block("", &cfg, exe, dir).unwrap();
+        assert_eq!(
+            folder_in_crontab(&tab, "TikTokStreak").as_deref(),
+            Some("/home/alice' run --retry/data")
+        );
+    }
+
+    #[test]
+    fn xml_builders_reject_control_characters() {
+        let cfg = ScheduleConfig::default();
+        assert!(
+            build_windows_task_xml(&cfg, Path::new("/ok"), Path::new("/bad\x07dir"), 180, None)
+                .is_err()
+        );
+        assert!(build_macos_launchd_plist(&cfg, Path::new("/ok"), Path::new("/bad\ndir")).is_err());
     }
 }

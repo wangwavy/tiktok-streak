@@ -7,17 +7,20 @@ random_messages = ["🔥"]
 
 [schedule]
 # Auto-registers and updates your OS scheduler (Windows Task Scheduler, macOS launchd, Linux systemd/cron)
+# On Linux with systemd it only runs while you are signed in, unless you ran `loginctl enable-linger` once
 enabled = true
 # 24-hour local time (default "00:01" = 12:01 AM, avoiding midnight OS timezone refreshes)
 time = "00:01"
-# Also run on first boot/logon if today's streaks were missed
+# Also run on first boot/logon if today's streaks were missed (never before `time`)
 run_on_boot = true
-# Seconds to wait after boot/logon so Wi-Fi/Ethernet comes up
+# Seconds to wait after boot/logon so Wi-Fi/Ethernet comes up (macOS always starts at once)
 boot_delay_secs = 45
-# Scheduler / daemon retries on failure (e.g. slow network on wake)
+# Retries on failure (e.g. slow network on wake). After that it tries again every hour.
 retry_count = 3
 retry_interval_mins = 2
+# Wake a sleeping computer for the run (Windows only)
 wake_to_run = false
+# The name of the scheduled task. A second copy of this folder needs another one.
 task_name = "TikTokStreak"
 
 [behavior]
@@ -38,21 +41,24 @@ run_timeout_secs = 180
 webhook_url = ""
 notify_on_success = false
 notify_on_failure = true
-# Optional prefix on failure alerts (e.g. Discord "<@123456789>")
+# Optional prefix on failure alerts (e.g. Discord "<@123456789>", not for ntfy)
 mention = ""
 
-[[targets]]
-label = "Example Friend (@handle)"
-user_id = "1234567890123456789"
-conversation_id = "0:1:1111111111111111111:1234567890123456789"
-enabled = true
+# Friends and groups. `tiktok-streak add @handle` and `add --group "Name"` write these for you.
+# [[targets]]
+# label = "Example Friend (@handle)"
+# user_id = "1234567890123456789"
+# conversation_id = "0:1:1111111111111111111:1234567890123456789"
+# The handle, if the label has another text than above. Only the chat with this handle gets the message.
+# handle = "handle"
+# enabled = true
 # Optional per-target overrides:
 # message = "custom streak message 🔥"
 # days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # priority = 0
 
-[[targets]]
-label = "Example Group"
-conversation_id = "9876543210987654321"
-is_group = true
-enabled = true
+# [[targets]]
+# label = "Example Group"
+# conversation_id = "9876543210987654321"
+# is_group = true
+# enabled = true

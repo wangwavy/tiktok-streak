@@ -3,11 +3,13 @@ services:
     build: .
     container_name: tiktok-streak
     restart: unless-stopped
-    shm_size: "512m"
-    # Match host UID/GID if ./data is owned by your user (or run `chown -R 10001:10001 ./data`)
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Runs as user 10001, so `sudo chown -R 10001:10001 data` first. To run as your own user, put
+    # UID=... and GID=... with the numbers from `id` in a file named .env next to this one.
     user: "${UID:-10001}:${GID:-10001}"
     environment:
-      # Set your local IANA timezone so schedule.time (default 00:00) matches your clock
+      # Set your local IANA timezone so schedule.time (default 00:01) matches your clock
       TZ: "UTC"
     volumes:
       # Place your config.toml and logged-in .profile/ inside ./data

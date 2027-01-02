@@ -1,5 +1,9 @@
 .profile/
+.profile.old/
 .run.lock
+.last-alert
+.env
+.env.*
 config.toml
 state.json
 target/

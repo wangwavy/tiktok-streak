@@ -9,6 +9,10 @@
 
 use std::process::{Command, Stdio};
 
+#[cfg(windows)]
+#[path = "../job_object.rs"]
+mod job_object;
+
 /// `CREATE_NO_WINDOW`: the child gets a console that is never shown, and so does everything it spawns.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -34,9 +38,13 @@ fn main() {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let code = match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(_) => 127,
+    let Ok(mut child) = cmd.spawn() else {
+        std::process::exit(127);
     };
-    std::process::exit(code);
+    // When Task Scheduler ends this launcher, the run and its browser have to end too
+    #[cfg(windows)]
+    let _job = job_object::JobGuard::attach(child.id());
+
+    let code = child.wait().ok().and_then(|status| status.code());
+    std::process::exit(code.unwrap_or(1));
 }

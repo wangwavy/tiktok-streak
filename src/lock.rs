@@ -29,11 +29,20 @@ impl std::error::Error for LockError {}
 impl RunLock {
     pub fn acquire(base_dir: &Path) -> std::result::Result<Self, LockError> {
         let path = base_dir.join(".run.lock");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(LockError::Io(anyhow::anyhow!(
+                "Refusing to open symlinked lockfile {}",
+                path.display()
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        // Anybody who can open it could also hold the lock
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
             .open(&path)
             .with_context(|| format!("Failed to open lockfile {}", path.display()))
             .map_err(LockError::Io)?;

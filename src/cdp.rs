@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::net::TcpListener;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,6 +11,9 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+
+#[cfg(target_os = "windows")]
+use crate::job_object;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -28,120 +31,6 @@ struct CdpIdHeader {
     id: Option<u64>,
 }
 
-#[cfg(target_os = "windows")]
-mod job_object {
-    use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
-    use std::ptr::null_mut;
-
-    type Handle = *mut c_void;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const PROCESS_SET_QUOTA: u32 = 0x0100;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-
-    #[repr(C)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    struct BasicLimitInfo {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    struct ExtendedLimitInfo {
-        basic_limit_information: BasicLimitInfo,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
-        fn SetInformationJobObject(
-            h_job: Handle,
-            job_object_information_class: u32,
-            lp_job_object_information: *const c_void,
-            cb_job_object_information_length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
-        -> Handle;
-        fn CloseHandle(h_object: Handle) -> i32;
-    }
-
-    /// Windows Job Object with `KILL_ON_JOB_CLOSE`: dropping this handle terminates Chrome
-    /// and all of its child renderer/GPU/crashpad processes automatically.
-    pub struct JobGuard(Handle);
-
-    unsafe impl Send for JobGuard {}
-    unsafe impl Sync for JobGuard {}
-
-    impl JobGuard {
-        pub fn attach(pid: u32) -> Option<Self> {
-            unsafe {
-                let job = CreateJobObjectW(null_mut(), null_mut());
-                if job.is_null() {
-                    return None;
-                }
-                let mut info: ExtendedLimitInfo = zeroed();
-                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let ok = SetInformationJobObject(
-                    job,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    (&info as *const ExtendedLimitInfo).cast(),
-                    size_of::<ExtendedLimitInfo>() as u32,
-                );
-                if ok == 0 {
-                    CloseHandle(job);
-                    return None;
-                }
-                let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-                if proc.is_null() {
-                    CloseHandle(job);
-                    return None;
-                }
-                let assigned = AssignProcessToJobObject(job, proc);
-                CloseHandle(proc);
-                if assigned == 0 {
-                    CloseHandle(job);
-                    return None;
-                }
-                Some(Self(job))
-            }
-        }
-    }
-
-    impl Drop for JobGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.0.is_null() {
-                    CloseHandle(self.0);
-                    self.0 = null_mut();
-                }
-            }
-        }
-    }
-}
-
 #[cfg(unix)]
 mod unix_pgroup {
     const SIGKILL: i32 = 9;
@@ -150,8 +39,8 @@ mod unix_pgroup {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    /// Ensures Chrome and all its renderer/GPU/crashpad children in the child process group
-    /// are terminated if the session is dropped or times out.
+    /// Ends the browser with all its helper processes. That also matters after the browser itself
+    /// has exited, because a helper can stay behind and keep the profile in use.
     pub struct ProcessGroupGuard(i32);
 
     impl ProcessGroupGuard {
@@ -166,10 +55,6 @@ mod unix_pgroup {
                 }
                 self.0 = 0;
             }
-        }
-
-        pub fn disarm(&mut self) {
-            self.0 = 0;
         }
     }
 
@@ -196,6 +81,29 @@ fn linux_needs_no_sandbox() -> bool {
         return true;
     }
     unsafe { geteuid() == 0 }
+}
+
+/// Has Linux end the browser also when this program is killed in a way that it can't react to.
+#[cfg(target_os = "linux")]
+fn end_with_this_program(cmd: &mut Command) {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: usize = 9;
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+        fn getppid() -> i32;
+    }
+    let parent = std::process::id();
+    // Only these two calls run between fork and exec, and both are safe there
+    unsafe {
+        cmd.pre_exec(move || {
+            prctl(PR_SET_PDEATHSIG, SIGKILL, 0usize, 0usize, 0usize);
+            // Killed before the line above
+            if u32::try_from(getppid()) != Ok(parent) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Low-level CDP WebSocket connection (decoupled from browser process for testability).
@@ -358,7 +266,7 @@ pub struct BrowserSession {
     #[cfg(target_os = "windows")]
     _job: Option<job_object::JobGuard>,
     #[cfg(unix)]
-    pgroup: Option<unix_pgroup::ProcessGroupGuard>,
+    _pgroup: Option<unix_pgroup::ProcessGroupGuard>,
     exited: bool,
 }
 
@@ -376,16 +284,27 @@ impl BrowserSession {
                 profile_dir.display()
             )
         })?;
-        std::fs::create_dir_all(&abs_profile)
+        let mut new_dir = std::fs::DirBuilder::new();
+        new_dir.recursive(true);
+        // It will hold the session
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new_dir, 0o700);
+        new_dir
+            .create(&abs_profile)
             .with_context(|| format!("Failed to create profile dir {}", abs_profile.display()))?;
 
         #[cfg(unix)]
         remove_foreign_profile_lock(&abs_profile);
 
-        let port = pick_free_port()?;
+        // The browser picks a free port itself and writes it here once it listens. Knocking on a
+        // port until it opens costs half a second per try on Windows.
+        let port_file = abs_profile.join("DevToolsActivePort");
+        let _ = std::fs::remove_file(&port_file);
+        let mut user_data_dir = OsString::from("--user-data-dir=");
+        user_data_dir.push(&abs_profile);
         let mut cmd = Command::new(&browser);
-        cmd.arg(format!("--remote-debugging-port={port}"))
-            .arg(format!("--user-data-dir={}", abs_profile.display()))
+        cmd.arg("--remote-debugging-port=0")
+            .arg(user_data_dir)
             .arg("--window-size=1920,1080")
             .arg("--disable-blink-features=AutomationControlled")
             .arg("--no-first-run")
@@ -417,14 +336,19 @@ impl BrowserSession {
         }
 
         #[cfg(target_os = "linux")]
-        if linux_needs_no_sandbox() {
-            cmd.arg("--no-sandbox")
-                .arg("--disable-dev-shm-usage")
-                .arg("--password-store=basic");
+        {
+            // The desktop's keyring is locked or missing in a scheduled run, and cookies saved with
+            // it can't be read then
+            cmd.arg("--password-store=basic");
+            if linux_needs_no_sandbox() {
+                cmd.arg("--no-sandbox").arg("--disable-dev-shm-usage");
+            }
         }
 
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        end_with_this_program(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -433,41 +357,11 @@ impl BrowserSession {
         #[cfg(target_os = "windows")]
         let job = child.id().and_then(job_object::JobGuard::attach);
         #[cfg(unix)]
-        let mut pgroup = child.id().and_then(unix_pgroup::ProcessGroupGuard::new);
+        let pgroup = child.id().and_then(unix_pgroup::ProcessGroupGuard::new);
 
-        let ws_url = match wait_for_page_ws_url(port, &mut child).await {
-            Ok(url) => url,
-            Err(err) => {
-                #[cfg(unix)]
-                if let Some(pg) = pgroup.as_mut() {
-                    if child.id().is_some() {
-                        pg.kill_group();
-                    } else {
-                        pg.disarm();
-                    }
-                }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
-        };
-
-        let conn = match CdpConn::connect(&ws_url).await {
-            Ok(c) => c,
-            Err(err) => {
-                #[cfg(unix)]
-                if let Some(pg) = pgroup.as_mut() {
-                    if child.id().is_some() {
-                        pg.kill_group();
-                    } else {
-                        pg.disarm();
-                    }
-                }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
-        };
+        // On an error the guards above end the browser
+        let ws_url = wait_for_page_ws_url(&port_file, &mut child).await?;
+        let conn = CdpConn::connect(&ws_url).await?;
 
         let mut session = Self {
             child,
@@ -475,7 +369,7 @@ impl BrowserSession {
             #[cfg(target_os = "windows")]
             _job: job,
             #[cfg(unix)]
-            pgroup,
+            _pgroup: pgroup,
             exited: false,
         };
 
@@ -603,91 +497,46 @@ impl BrowserSession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let found = res
-            .get("cookies")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| {
-                arr.iter().find(|c| {
-                    let is_session = c.get("name").and_then(|n| n.as_str()) == Some("sessionid");
-                    let non_empty = c
-                        .get("value")
-                        .and_then(|v| v.as_str())
-                        .map(|s| !s.is_empty())
-                        .unwrap_or(false);
-                    let not_expired = c
-                        .get("expires")
-                        .and_then(|e| e.as_f64())
-                        .map(|exp| exp <= 0.0 || exp > now_secs)
-                        .unwrap_or(true);
-                    is_session && non_empty && not_expired
-                })
-            })
-            .and_then(|c| c.get("value"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        Ok(found)
+        Ok(session_cookie(&res, now_secs))
     }
 
     pub fn is_browser_exited(&mut self) -> bool {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.exited = true;
-            #[cfg(unix)]
-            if let Some(pg) = self.pgroup.as_mut() {
-                pg.disarm();
-            }
-            return true;
-        }
-        false
+        self.exited = self.exited || matches!(self.child.try_wait(), Ok(Some(_)));
+        self.exited
     }
 
-    /// Closes Chrome gracefully. Pass `wait_for_flush = true` after `login` so newly written
-    /// cookies flush cleanly; regular runs still wait up to 700ms (returning immediately on exit)
-    /// so rotated session cookies flush without forced kills.
-    pub async fn close(mut self, wait_for_flush: bool) {
+    /// Asks the browser to close, which saves its cookies, and tells whether it did. One that hangs
+    /// is ended, after a longer wait if `has_new_login`.
+    pub async fn close(mut self, has_new_login: bool) -> bool {
         if self.exited {
-            return;
+            return true;
         }
-        let (cdp_ms, wait_ms) = if wait_for_flush {
-            (1500, 1800)
-        } else {
-            (300, 700)
-        };
+        let wait = Duration::from_secs(if has_new_login { 10 } else { 5 });
         let _ = timeout(
-            Duration::from_millis(cdp_ms),
+            Duration::from_millis(1500),
             self.conn.call("Browser.close", json!({})),
         )
         .await;
         let _ = timeout(Duration::from_millis(80), self.conn.close()).await;
-        let waited = timeout(Duration::from_millis(wait_ms), self.child.wait()).await;
-        if matches!(waited, Ok(Ok(_))) {
-            #[cfg(unix)]
-            if let Some(pg) = self.pgroup.as_mut() {
-                pg.disarm();
-            }
-        } else {
-            #[cfg(unix)]
-            if let Some(pg) = self.pgroup.as_mut() {
-                pg.kill_group();
-            }
-            let _ = self.child.kill().await;
-            let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
+        self.exited = matches!(timeout(wait, self.child.wait()).await, Ok(Ok(_)));
+        if !self.exited {
+            let _ = timeout(Duration::from_secs(1), self.child.kill()).await;
         }
-        self.exited = true;
+        self.exited
+        // Dropping the job or the process group ends whatever is left
     }
 }
 
-impl Drop for BrowserSession {
-    fn drop(&mut self) {
-        if !self.exited {
-            #[cfg(unix)]
-            if let Some(pg) = self.pgroup.as_mut() {
-                pg.kill_group();
-            }
-            let _ = self.child.start_kill();
-        }
-        // On Windows, dropping `_job` closes the Job Object handle and terminates lingering children;
-        // on Unix, dropping `pgroup` sends SIGKILL to the browser process group if not disarmed.
-    }
+fn session_cookie(cookies: &Value, now_secs: f64) -> Option<String> {
+    let is_valid = |c: &&Value| {
+        // A cookie without an end, or with -1, lasts as long as the browser keeps it
+        let end = c["expires"].as_f64().unwrap_or(-1.0);
+        c["name"] == "sessionid"
+            && c["value"].as_str().is_some_and(|v| !v.is_empty())
+            && (end <= 0.0 || end > now_secs)
+    };
+    let found = cookies["cookies"].as_array()?.iter().find(is_valid)?;
+    found["value"].as_str().map(str::to_string)
 }
 
 /// Chrome refuses a profile whose `SingletonLock` names another computer. That is what a killed
@@ -718,11 +567,6 @@ fn remove_foreign_profile_lock(profile: &Path) {
             let _ = std::fs::remove_file(profile.join(name));
         }
     }
-}
-
-fn pick_free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("Failed to bind ephemeral port")?;
-    Ok(listener.local_addr()?.port())
 }
 
 pub fn is_valid_local_ws_url(ws_url: &str, port: u16) -> bool {
@@ -861,7 +705,7 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn wait_for_page_ws_url(port: u16, child: &mut Child) -> Result<String> {
+async fn wait_for_page_ws_url(port_file: &Path, child: &mut Child) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -870,7 +714,8 @@ async fn wait_for_page_ws_url(port: u16, child: &mut Child) -> Result<String> {
             ));
         }
 
-        if let Ok(targets) = fetch_local_json_list(port).await
+        if let Some(port) = read_port(port_file)
+            && let Ok(targets) = fetch_local_json_list(port).await
             && let Some(ws) = targets
                 .into_iter()
                 .find(|t| t.target_type == "page")
@@ -881,12 +726,25 @@ async fn wait_for_page_ws_url(port: u16, child: &mut Child) -> Result<String> {
             }
             return Err(anyhow!("Rejected non-loopback CDP WebSocket URL: {ws}"));
         }
-        sleep(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(5)).await;
     }
 
-    Err(anyhow!(
-        "Timed out waiting for Chrome DevTools endpoint on port {port}"
-    ))
+    Err(anyhow!("Timed out waiting for the browser to start"))
+}
+
+/// The port in the browser's `DevToolsActivePort` file, once it is written in full.
+fn read_port(port_file: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(port_file).ok()?;
+    let (port, _) = text.split_once('\n')?;
+    port.trim().parse().ok().filter(|port| *port > 0)
+}
+
+/// The browser that is set in the environment, as (name, value).
+pub fn browser_from_env() -> Option<(&'static str, String)> {
+    ["TIKTOK_STREAK_BROWSER", "CHROME_BIN", "CHROMIUM_BIN"]
+        .into_iter()
+        .filter_map(|key| Some((key, std::env::var(key).ok()?.trim().to_string())))
+        .find(|(_, value)| !value.is_empty())
 }
 
 pub fn find_browser(override_path: Option<&str>) -> Result<PathBuf> {
@@ -898,16 +756,12 @@ pub fn find_browser(override_path: Option<&str>) -> Result<PathBuf> {
         return Err(anyhow!("Configured browser_path is not a file: {p}"));
     }
 
-    for env_key in ["TIKTOK_STREAK_BROWSER", "CHROME_BIN", "CHROMIUM_BIN"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let path = PathBuf::from(trimmed);
-                if path.is_file() {
-                    return Ok(path);
-                }
-            }
+    if let Some((key, value)) = browser_from_env() {
+        let path = PathBuf::from(&value);
+        if path.is_file() {
+            return Ok(path);
         }
+        return Err(anyhow!("{key} is set to {value}, which is not a file"));
     }
 
     #[cfg(target_os = "windows")]
@@ -1160,9 +1014,10 @@ mod tests {
             let pad = vec![b' '; 64 * 1024];
             for _ in 0..5 {
                 if sock.write_all(&pad).await.is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = sock.write_all(b"[]").await;
         });
         assert!(fetch_local_json_list(big_port).await.is_err());
         s4.await.unwrap();
@@ -1264,6 +1119,39 @@ mod tests {
         );
         err_conn.close().await;
         err_server.await.unwrap();
+    }
+
+    #[test]
+    fn only_a_cookie_that_has_not_ended_is_a_session() {
+        let cookie = |name: &str, value: &str, end: Value| json!({ "cookies": [{ "name": name, "value": value, "expires": end }] });
+        for (cookies, expected) in [
+            (cookie("sessionid", "x", json!(1001.5)), Some("x")),
+            (cookie("sessionid", "x", json!(-1)), Some("x")),
+            (cookie("sessionid", "x", Value::Null), Some("x")),
+            (cookie("sessionid", "x", json!(999)), None),
+            (cookie("sessionid", "", json!(1001)), None),
+            (cookie("other", "x", json!(1001)), None),
+            (json!({}), None),
+        ] {
+            let found = session_cookie(&cookies, 1000.0);
+            assert_eq!(found.as_deref(), expected, "{cookies}");
+        }
+    }
+
+    #[test]
+    fn the_port_is_read_once_the_browser_has_written_it_in_full() {
+        let file = std::env::temp_dir().join(format!("ts_port_{}", std::process::id()));
+        for (text, port) in [
+            ("", None),
+            ("412", None),
+            ("41234\n/x", Some(41234)),
+            ("0\n", None),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_port(&file), port, "{text:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_port(&file), None);
     }
 
     #[cfg(unix)]

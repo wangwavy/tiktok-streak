@@ -4,7 +4,7 @@ FROM rust:1-slim-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked
+RUN cargo build --release --locked --bin tiktok-streak
 
 FROM debian:bookworm-slim
 
@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown tiktok:tiktok /data
 
 COPY --from=builder /src/target/release/tiktok-streak /usr/local/bin/tiktok-streak
+COPY LICENSE /usr/share/doc/tiktok-streak/LICENSE
 
 ENV CHROME_BIN=/usr/bin/chromium \
     TIKTOK_STREAK_NO_SANDBOX=1 \

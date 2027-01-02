@@ -85,15 +85,21 @@
   const show = (cid) => {
     open = cid;
     const chat = chats[cid];
+    const before = [...document.querySelectorAll('[data-e2e="dm-new-chat-item"]')];
     document.getElementById('pane').innerHTML =
       '<b data-e2e="dm-new-chat-nickname"></b><i data-e2e="chat-uniqueid"></i>' +
       '<div data-e2e="dm-new-message-list"></div>' +
       '<div data-e2e="dm-new-chat-bottom"><div data-e2e="message-input-area">' +
       '<div contenteditable="true" role="textbox" style="min-height:20px"></div></div>' +
       '<button data-e2e="dm-new-send-btn">Send</button></div>';
-    document.querySelector('[data-e2e="dm-new-chat-nickname"]').textContent = chat.nick;
-    document.querySelector('[data-e2e="chat-uniqueid"]').textContent = '@' + chat.uid;
-    document.querySelector('[data-e2e="dm-new-send-btn"]').onclick = () => send(cid);
+    document.querySelector('[data-e2e="dm-new-chat-nickname"]').textContent = chat.title || chat.nick;
+    document.querySelector('[data-e2e="chat-uniqueid"]').textContent = !cid.includes(':') ? '' : '@' + chat.uid;
+    document.querySelector('[data-e2e="dm-new-send-btn"]').onclick = () => open === cid && send(cid);
+    // The title can change before the messages do
+    if (chat.keepsOld) {
+      document.querySelector('[data-e2e="dm-new-message-list"]').append(...before);
+      setTimeout(() => before.forEach((el) => el.remove()), chat.keepsOld);
+    }
     setTimeout(() => open === cid && renderList(), chat.historyDelay || 0);
     // Messages the browser has not cached yet come in from the server a moment after the others
     for (const m of chat.messages.filter((m) => m.syncDelay)) {
